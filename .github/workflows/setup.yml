@@ -21,6 +21,9 @@ jobs:
       - name: Unix wrapper tests
         if: runner.os != 'Windows'
         run: sh tests/test_copilot_shell_defaults.sh
+      - name: zshrc fallback test
+        if: runner.os != 'Windows'
+        run: sh tests/test_zshrc_fallback.sh
       - name: PowerShell wrapper tests
         if: runner.os == 'Windows'
         shell: pwsh
