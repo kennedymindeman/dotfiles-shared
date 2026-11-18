@@ -21,13 +21,16 @@ import tempfile
 
 import click
 import questionary
-from rich.console import Console, Group
+from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
 
-console = Console()
-err_console = Console(stderr=True)
+# Messages print literally on one physical line so commands and URLs copy
+# whole: no wrapping, no auto-highlighting, no :emoji: codes.
+_PLAIN = {"soft_wrap": True, "highlight": False, "emoji": False}
+console = Console(**_PLAIN)
+err_console = Console(stderr=True, **_PLAIN)
 
 _TTY = sys.stdout.isatty()
 
@@ -84,7 +87,10 @@ class Wizard:
         body = [f"[dim]{self.total} stages[/]", ""]
         body += [f"[dim]{escape(line)}[/]" for line in self.intro]
         body.append("[dim]Stop any time with Ctrl-C and re-run later.[/]")
-        console.print(Panel("\n".join(body), title=f"[bold blue]{escape(self.title)}"))
+        console.print(
+            Panel("\n".join(body), title=f"[bold blue]{escape(self.title)}"),
+            soft_wrap=False,  # wrap intro lines inside the box
+        )
         pause("Ready to start?")
 
     def stage(self, name):
@@ -100,23 +106,18 @@ class Wizard:
 
     def finish(self, ok=True):
         self.clear()
-        lines = [f"[dim]wrote {k} {ARROW} {escape(p)}[/]" for k, p in self.written]
-        if self.todo:
-            lines.append(f"[yellow]{WARN} still to do by hand:[/]")
-            lines += [f"  - {escape(item)}" for item in self.todo]
         title, style = (
             (f"{CHECK} Done", "green")
             if ok
             else (f"{WARN} Finished with steps left", "yellow")
         )
-        console.print(
-            Panel(
-                Group(*lines),
-                title=f"[bold]{title}",
-                border_style=style,
-                title_align="left",
-            )
-        )
+        console.print(Rule(f"[bold]{title}", style=style, align="left"))
+        for key, path in self.written:
+            note(f"wrote {key} {ARROW} {path}")
+        if self.todo:
+            warn("still to do by hand:")
+            for item in self.todo:
+                note(f"  - {item}")
 
     def write_env(self, path, key, value):
         write_env(path, key, value)
@@ -152,8 +153,7 @@ def die(msg, code=1):
 def show_url(url):
     """Print a URL for the human to open. Never launches a browser: these
     wizards often run on a headless machine over ssh."""
-    # soft_wrap keeps a long URL on one line so it copies whole.
-    console.print(f"  [green]{OPEN} open[/] {escape(str(url))}", soft_wrap=True)
+    console.print(f"  [green]{OPEN} open[/] {escape(str(url))}")
 
 
 def status(msg):

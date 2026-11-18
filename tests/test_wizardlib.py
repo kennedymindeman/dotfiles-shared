@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -131,15 +132,34 @@ class PromptTests(unittest.TestCase):
             with self.subTest(fn=fn.__name__):
                 self.assert_stops("", fn, *args)
 
-    def test_ctrl_c_stops(self):
-        with mock.patch.object(
-            click.termui, "visible_prompt_func", side_effect=KeyboardInterrupt
+    def test_ctrl_c_stops_every_prompt(self):
+        for fn, args, reader in (
+            (w.ask, ("x",), "visible_prompt_func"),
+            (w.ask_secret, ("x",), "hidden_prompt_func"),
+            (w.pause, (), "visible_prompt_func"),
+            (w.confirm, ("x",), "visible_prompt_func"),
         ):
-            self.assert_stops("", w.ask, "x")
-        with mock.patch.object(
-            click.termui, "hidden_prompt_func", side_effect=KeyboardInterrupt
-        ):
-            self.assert_stops("", w.ask_secret, "x")
+            # Patched inside the isolation, which installs its own readers;
+            # the input is not empty, so only the interrupt can stop it.
+            with (
+                self.subTest(fn=fn.__name__),
+                CliRunner().isolation(input="y\n") as (_, err, _),
+                mock.patch.object(
+                    click.termui, reader, side_effect=KeyboardInterrupt
+                ) as read,
+                self.assertRaises(SystemExit) as cm,
+            ):
+                fn(*args)
+            read.assert_called_once()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("Stopped. Re-run any time.", err.getvalue().decode())
+
+    def test_stage_header_counts_stages(self):
+        wiz = w.Wizard("T", 3)
+        self.run_with("", wiz.stage, "First")
+        _, out, _ = self.run_with("", wiz.stage, "Second")
+        self.assertIn("Stage 2 of 3", out)
+        self.assertIn("Second", out)
 
     def test_select_returns_choice(self):
         with mock.patch("questionary.select") as select:
@@ -186,6 +206,71 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             for m in (prompt, confirm, select):
                 m.assert_not_called()
+
+
+class TTYBuffer(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class LiteralLineTests(unittest.TestCase):
+    """Text a user copies prints literally on one physical line at width 80."""
+
+    CMD = "ssh host 'cd ~/" + "a" * 77 + " && make' && scp -p ~/" + "b" * 80 + " host:"
+
+    def load(self):
+        """A fresh library on an 80-column terminal, as a wizard would see it."""
+        out = TTYBuffer()
+        spec = importlib.util.spec_from_file_location("wizardlib_lines", w.__file__)
+        lib = importlib.util.module_from_spec(spec)
+        env = {"COLUMNS": "80", "TERM": "xterm-256color"}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(sys, "stdout", out),
+            mock.patch.object(sys, "stderr", out),
+        ):
+            os.environ.pop("NO_COLOR", None)
+            spec.loader.exec_module(lib)
+        return lib, out
+
+    def lines(self, out):
+        return re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue()).splitlines()
+
+    def test_messages_and_summary_never_wrap(self):
+        self.assertEqual(len(self.CMD), 200)
+        lib, out = self.load()
+        with (
+            mock.patch.object(sys, "stdout", out),
+            mock.patch.object(sys, "stderr", out),
+        ):
+            for helper in (lib.say, lib.step, lib.note, lib.warn, lib.ok, lib.show_url):
+                helper(self.CMD)
+            with self.assertRaises(SystemExit):
+                lib.die(self.CMD)
+            wiz = lib.Wizard("T", 1)
+            wiz.written.append(("KEY", "/" + "p" * 200))
+            wiz.todo.append(self.CMD)
+            wiz.finish(ok=False)
+        lines = self.lines(out)
+        hits = [line for line in lines if self.CMD in line]
+        self.assertEqual(len(hits), 8, lines)
+        written = [line for line in lines if "p" * 200 in line]
+        self.assertEqual(len(written), 1, lines)
+        for line in hits + written:
+            self.assertNotIn("│", line)
+        # Nothing else: no wrapped fragments of the long text.
+        self.assertFalse([x for x in lines if "aaaa" in x and self.CMD not in x])
+
+    def test_message_text_is_not_restyled(self):
+        lib, out = self.load()
+        msg = (
+            f"Project ID: {lib.BOLD}abc-123{lib.RESET}"
+            " port 8080 /tmp/x https://e.com set FOO=:key: [b]"
+        )
+        with mock.patch.object(sys, "stdout", out):
+            lib.say(msg)
+        self.assertEqual(lib.BOLD, "\x1b[1m")
+        self.assertEqual(out.getvalue(), f"  {msg}\n")
 
 
 class StatusTests(unittest.TestCase):
