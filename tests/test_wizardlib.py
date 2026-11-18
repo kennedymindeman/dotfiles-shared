@@ -4,9 +4,15 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import click
+from click.testing import CliRunner
+from rich.console import Console
+from rich.status import Status
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
 import wizardlib as w
@@ -61,38 +67,136 @@ class EnvTests(unittest.TestCase):
 
 
 class PromptTests(unittest.TestCase):
+    """Drives the click prompts with CliRunner's input stream; the terminal
+    check is patched out because that stream is not a TTY."""
+
+    def setUp(self):
+        patcher = mock.patch.object(w, "_require_terminal")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_with(self, text, fn, *args, **kwargs):
+        """Call fn with `text` as stdin; return (result, stdout, stderr)."""
+        with CliRunner().isolation(input=text) as (out, err, _):
+            result = fn(*args, **kwargs)
+        return result, out.getvalue().decode(), err.getvalue().decode()
+
+    def assert_stops(self, text, fn, *args):
+        with (
+            CliRunner().isolation(input=text) as (_, err, _),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            fn(*args)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("Stopped. Re-run any time.", err.getvalue().decode())
+
     def test_ask_keeps_current_on_enter(self):
-        with mock.patch("builtins.input", return_value=""):
-            self.assertEqual(w.ask("x", current="old"), "old")
+        value, out, _ = self.run_with("\n", w.ask, "Name", current="old")
+        self.assertEqual(value, "old")
+        self.assertIn("[Enter keeps current]", out)
 
-    def test_ask_secret_retries_until_value(self):
-        with mock.patch("getpass.getpass", side_effect=["", "s3"]):
-            self.assertEqual(w.ask_secret("x"), "s3")
+    def test_ask_requires_a_value(self):
+        value, out, _ = self.run_with("\n  \nnew\n", w.ask, "Name")
+        self.assertEqual(value, "new")
+        self.assertEqual(out.count("a value is required"), 2)
 
-    def test_eof_exits_cleanly(self):
-        with (
-            mock.patch("builtins.input", side_effect=EOFError),
-            self.assertRaises(SystemExit),
+    def test_ask_optional_accepts_empty(self):
+        value, _, _ = self.run_with("\n", w.ask, "Name", required=False)
+        self.assertEqual(value, "")
+
+    def test_ask_secret_is_hidden_and_retries(self):
+        value, out, _ = self.run_with("\ns3cret\n", w.ask_secret, "Key")
+        self.assertEqual(value, "s3cret")
+        self.assertNotIn("s3cret", out)
+        self.assertIn("a value is required", out)
+
+    def test_ask_secret_keeps_current_without_showing_it(self):
+        value, out, _ = self.run_with("\n", w.ask_secret, "Key", current="old-key")
+        self.assertEqual(value, "old-key")
+        self.assertIn("Key [Enter keeps current]", out)
+        self.assertNotIn("old-key", out)
+
+    def test_pause_and_confirm(self):
+        self.assertIsNone(self.run_with("\n", w.pause)[0])
+        self.assertTrue(self.run_with("y\n", w.confirm, "Go?")[0])
+        self.assertFalse(self.run_with("\n", w.confirm, "Go?")[0])
+
+    def test_closed_input_stops_every_prompt(self):
+        for fn, args in (
+            (w.ask, ("x",)),
+            (w.ask_secret, ("x",)),
+            (w.pause, ()),
+            (w.confirm, ("x",)),
         ):
-            w.ask("x")
-        with (
-            mock.patch("getpass.getpass", side_effect=EOFError),
-            self.assertRaises(SystemExit),
-        ):
-            w.ask_secret("x")
+            with self.subTest(fn=fn.__name__):
+                self.assert_stops("", fn, *args)
 
-    def test_pause_stops_on_eof(self):
-        with (
-            mock.patch("builtins.input", side_effect=EOFError),
-            self.assertRaises(SystemExit),
+    def test_ctrl_c_stops(self):
+        with mock.patch.object(
+            click.termui, "visible_prompt_func", side_effect=KeyboardInterrupt
         ):
-            w.pause()
+            self.assert_stops("", w.ask, "x")
+        with mock.patch.object(
+            click.termui, "hidden_prompt_func", side_effect=KeyboardInterrupt
+        ):
+            self.assert_stops("", w.ask_secret, "x")
 
-    def test_confirm(self):
-        with mock.patch("builtins.input", return_value="y"):
-            self.assertTrue(w.confirm("go?"))
-        with mock.patch("builtins.input", side_effect=EOFError):
-            self.assertFalse(w.confirm("go?"))
+    def test_select_returns_choice(self):
+        with mock.patch("questionary.select") as select:
+            select.return_value.ask.return_value = "work"
+            self.assertEqual(w.select("Account?", ["personal", "work"]), "work")
+        select.assert_called_once_with("Account?", choices=["personal", "work"])
+
+    def test_cancelled_select_stops(self):
+        with mock.patch("questionary.select") as select:
+            select.return_value.ask.return_value = None
+            self.assert_stops("", w.select, "Account?", ["a", "b"])
+
+
+class TerminalTests(unittest.TestCase):
+    def test_no_terminal_exits_before_first_prompt(self):
+        prompts = [
+            mock.patch("click.prompt"),
+            mock.patch("click.confirm"),
+            mock.patch("questionary.select"),
+        ]
+        for name, call in (
+            ("banner", lambda: w.Wizard("T", 1).banner()),
+            ("ask", lambda: w.ask("x")),
+            ("ask_secret", lambda: w.ask_secret("x")),
+            ("pause", w.pause),
+            ("confirm", lambda: w.confirm("x")),
+            ("select", lambda: w.select("x", ["a"])),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                self.subTest(name),
+                mock.patch.object(sys, "stdin", io.StringIO("typed\n")),
+                mock.patch.object(sys, "stdout", out),
+                mock.patch.object(sys, "stderr", err),
+                prompts[0] as prompt,
+                prompts[1] as confirm,
+                prompts[2] as select,
+                self.assertRaises(SystemExit) as cm,
+            ):
+                call()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(err.getvalue().count("\n"), 1)
+            self.assertIn("needs an interactive terminal", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            for m in (prompt, confirm, select):
+                m.assert_not_called()
+
+
+class StatusTests(unittest.TestCase):
+    def test_status_wraps_the_block(self):
+        out = io.StringIO()
+        console = Console(file=out, force_terminal=True)
+        with mock.patch.object(w, "console", console), w.status("Working") as s:
+            ran = True
+        self.assertTrue(ran)
+        self.assertIsInstance(s, Status)
+        self.assertIn("Working", out.getvalue())
 
 
 class EncodingTests(unittest.TestCase):
@@ -116,13 +220,20 @@ class EncodingTests(unittest.TestCase):
                 with (
                     mock.patch.object(sys, "stdout", out),
                     mock.patch.object(sys, "stderr", err),
-                    mock.patch("builtins.input", return_value=""),
+                    mock.patch.object(
+                        click.termui, "visible_prompt_func", return_value=""
+                    ),
+                    mock.patch.object(lib, "_require_terminal"),
                 ):
                     for helper in (lib.say, lib.step, lib.note, lib.warn, lib.ok):
                         helper("msg")
                     lib.show_url("https://example.com")
                     with self.assertRaises(SystemExit):
                         lib.die("msg")
+                    # A terminal console draws the spinner frames.
+                    term = Console(file=out, force_terminal=True)
+                    with mock.patch.object(lib, "console", term), lib.status("msg"):
+                        time.sleep(0.2)
                     wiz = lib.Wizard("Title", 1, intro=["intro"])
                     wiz.banner()
                     wiz.stage("Stage")

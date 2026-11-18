@@ -7,15 +7,27 @@ import it from there:
     sys.path.insert(0, os.path.expanduser("~/.config/dotfiles"))
     import wizardlib as w
 
-Stdlib only. Input comes from input()/getpass(), so tests can drive a wizard by
-patching builtins.input and getpass.getpass.
+Needs click, rich, and questionary from the wizard's own uv dependency block.
+Output goes through rich, prompts through click, select lists through
+questionary. Prompts exit with one line when stdin is not a terminal; tests
+drive them by patching `_require_terminal` and feeding input through
+click.testing.CliRunner().isolation(input=...).
 """
 
-import getpass
 import os
 import re
 import sys
 import tempfile
+
+import click
+import questionary
+from rich.console import Console, Group
+from rich.markup import escape
+from rich.panel import Panel
+from rich.rule import Rule
+
+console = Console()
+err_console = Console(stderr=True)
 
 _TTY = sys.stdout.isatty()
 
@@ -40,7 +52,9 @@ def _encodes(stream, text):
 _GLYPHS = "▸·✓⚠↗→•✗"
 if all(_encodes(s, _GLYPHS) for s in (sys.stdout, sys.stderr)):
     STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = _GLYPHS
+    SPINNER = "dots"
 else:
+    SPINNER = "line"
     STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = [
         ">",
         "-",
@@ -62,102 +76,131 @@ class Wizard:
 
     # screens
     def clear(self):
-        if _TTY:
-            print("\033[2J\033[3J\033[H", end="")
+        console.clear()  # no-op when stdout is not a terminal
 
     def banner(self):
+        _require_terminal()
         self.clear()
-        print(f"\n{BOLD}{BLUE}  {self.title}{RESET}")
-        print(f"{DIM}  {self.total} stages{RESET}\n")
-        for line in self.intro:
-            print(f"{DIM}  {line}{RESET}")
-        print(f"{DIM}  Stop any time with Ctrl-C and re-run later.{RESET}")
+        body = [f"[dim]{self.total} stages[/]", ""]
+        body += [f"[dim]{escape(line)}[/]" for line in self.intro]
+        body.append("[dim]Stop any time with Ctrl-C and re-run later.[/]")
+        console.print(Panel("\n".join(body), title=f"[bold blue]{escape(self.title)}"))
         pause("Ready to start?")
 
     def stage(self, name):
         self.clear()
         self.index += 1
-        print(
-            f"\n{BOLD}{BLUE}{STAGE} Stage {self.index}/{self.total} {SEP} {name}{RESET}"
+        console.print(
+            Rule(
+                f"[bold blue]{STAGE} Stage {self.index} of {self.total} {SEP} "
+                f"{escape(name)}",
+                align="left",
+            )
         )
 
     def finish(self, ok=True):
         self.clear()
-        mark = (
-            f"{GREEN}  {CHECK} Done"
-            if ok
-            else f"{YELLOW}  {WARN} Finished with steps left"
-        )
-        print(f"\n{BOLD}{mark}{RESET}")
-        for key, path in self.written:
-            note(f"wrote {key} {ARROW} {path}")
+        lines = [f"[dim]wrote {k} {ARROW} {escape(p)}[/]" for k, p in self.written]
         if self.todo:
-            print()
-            warn("still to do by hand:")
-            for item in self.todo:
-                note(f"  - {item}")
-        print()
+            lines.append(f"[yellow]{WARN} still to do by hand:[/]")
+            lines += [f"  - {escape(item)}" for item in self.todo]
+        title, style = (
+            (f"{CHECK} Done", "green")
+            if ok
+            else (f"{WARN} Finished with steps left", "yellow")
+        )
+        console.print(
+            Panel(
+                Group(*lines),
+                title=f"[bold]{title}",
+                border_style=style,
+                title_align="left",
+            )
+        )
 
     def write_env(self, path, key, value):
         write_env(path, key, value)
         self.written.append((key, str(path)))
-        print(f"  {GREEN}{CHECK} wrote{RESET} {key} {ARROW} {path}")
+        console.print(f"  [green]{CHECK} wrote[/] {key} {ARROW} {escape(str(path))}")
 
 
 def say(msg):
-    print(f"  {msg}")
+    console.print(f"  {escape(str(msg))}")
 
 
 def step(msg):
-    print(f"  {BLUE}{BULLET}{RESET} {msg}")
+    console.print(f"  [blue]{BULLET}[/] {escape(str(msg))}")
 
 
 def note(msg):
-    print(f"  {DIM}{msg}{RESET}")
+    console.print(f"  [dim]{escape(str(msg))}[/]")
 
 
 def warn(msg):
-    print(f"  {YELLOW}{WARN} {msg}{RESET}")
+    console.print(f"  [yellow]{WARN} {escape(str(msg))}[/]")
 
 
 def ok(msg):
-    print(f"  {GREEN}{CHECK}{RESET} {msg}")
+    console.print(f"  [green]{CHECK}[/] {escape(str(msg))}")
 
 
 def die(msg, code=1):
-    print(f"  {RED}{CROSS} {msg}{RESET}", file=sys.stderr)
+    err_console.print(f"  [red]{CROSS} {escape(str(msg))}[/]")
     sys.exit(code)
 
 
 def show_url(url):
     """Print a URL for the human to open. Never launches a browser: these
     wizards often run on a headless machine over ssh."""
-    print(f"  {GREEN}{OPEN} open{RESET} {url}")
+    # soft_wrap keeps a long URL on one line so it copies whole.
+    console.print(f"  [green]{OPEN} open[/] {escape(str(url))}", soft_wrap=True)
+
+
+def status(msg):
+    """Spinner while the wizard runs a command:
+
+        with w.status("Uploading"):
+            subprocess.run(...)
+
+    Never prompt inside it: the live display redraws over the prompt
+    (https://github.com/Textualize/rich/discussions/1641)."""
+    return console.status(escape(str(msg)), spinner=SPINNER)
+
+
+def _require_terminal():
+    if not sys.stdin.isatty():
+        die("This wizard needs an interactive terminal; run it directly, not piped.")
+
+
+def _prompt(fn, *args, **kwargs):
+    """Run a click prompt; Ctrl-C or closed input stops the wizard cleanly."""
+    _require_terminal()
+    try:
+        return fn(*args, **kwargs)
+    except click.Abort:
+        console.print()
+        die("Stopped. Re-run any time.")
 
 
 def pause(msg="Press Enter to continue"):
-    try:
-        input(f"  {DIM}{msg}{RESET} ")
-    except EOFError:
-        die("Stopped: input closed. Re-run any time.")
+    _prompt(click.prompt, f"  {msg}", default="", show_default=False, prompt_suffix=" ")
 
 
 def confirm(question):
-    try:
-        reply = input(f"  {YELLOW}? {question} [y/N]{RESET} ")
-    except EOFError:
-        return False
-    return reply.strip().lower().startswith("y")
+    return _prompt(click.confirm, f"  {question}", default=False)
 
 
 def ask(prompt, current=None, required=True):
     """Visible input. Enter keeps `current` when one is given."""
-    hint = f" {DIM}[Enter keeps current]{RESET}" if current else ""
+    hint = " [Enter keeps current]" if current else ""
     while True:
-        try:
-            value = input(f"  {BOLD}{prompt}{RESET}{hint} ").strip()
-        except EOFError:
-            die("Stopped: input closed. Re-run any time.")
+        value = _prompt(
+            click.prompt,
+            f"  {prompt}{hint}",
+            default="",
+            show_default=False,
+            prompt_suffix=" ",
+        ).strip()
         if not value and current:
             return current
         if value or not required:
@@ -166,18 +209,31 @@ def ask(prompt, current=None, required=True):
 
 
 def ask_secret(prompt, current=None):
-    """Hidden input. Enter keeps `current` when one is given."""
+    """Hidden input. Enter keeps `current` when one is given; it is never shown."""
     hint = " [Enter keeps current]" if current else ""
     while True:
-        try:
-            value = getpass.getpass(f"  {prompt}{hint} ").strip()
-        except EOFError:
-            die("Stopped: input closed. Re-run any time.")
+        value = _prompt(
+            click.prompt,
+            f"  {prompt}{hint}",
+            default="",
+            show_default=False,
+            hide_input=True,
+            prompt_suffix=" ",
+        ).strip()
         if not value and current:
             return current
         if value:
             return value
         warn("a value is required")
+
+
+def select(prompt, choices):
+    """Arrow-key list; returns the chosen value. Esc or Ctrl-C stops the wizard."""
+    _require_terminal()
+    value = questionary.select(prompt, choices=choices).ask()
+    if value is None:
+        die("Stopped. Re-run any time.")
+    return value
 
 
 def read_env(path, key):
