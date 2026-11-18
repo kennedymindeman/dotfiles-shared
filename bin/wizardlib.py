@@ -22,9 +22,9 @@ import tempfile
 import click
 import questionary
 from rich.console import Console
-from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.text import Text
 
 # Messages print literally on one physical line so commands and URLs copy
 # whole: no wrapping, no auto-highlighting, no :emoji: codes.
@@ -55,9 +55,9 @@ def _encodes(stream, text):
 _GLYPHS = "▸·✓⚠↗→•✗"
 if all(_encodes(s, _GLYPHS) for s in (sys.stdout, sys.stderr)):
     STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = _GLYPHS
-    SPINNER = "dots"
+    SPINNER, RULE = "dots", "─"
 else:
-    SPINNER = "line"
+    SPINNER, RULE = "line", "-"  # untitled Rule ignores ascii_only
     STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = [
         ">",
         "-",
@@ -84,25 +84,23 @@ class Wizard:
     def banner(self):
         _require_terminal()
         self.clear()
-        body = [f"[dim]{self.total} stages[/]", ""]
-        body += [f"[dim]{escape(line)}[/]" for line in self.intro]
-        body.append("[dim]Stop any time with Ctrl-C and re-run later.[/]")
+        body = [f"{self.total} stages", "", *self.intro]
+        body.append("Stop any time with Ctrl-C and re-run later.")
+        console.print(Text(str(self.title), style="bold blue"))
         console.print(
-            Panel("\n".join(body), title=f"[bold blue]{escape(self.title)}"),
+            Panel(Text("\n".join(map(str, body)), style="dim")),
             soft_wrap=False,  # wrap intro lines inside the box
         )
         pause("Ready to start?")
 
+    # Headings print as a text line over a plain Rule: a Rule title would be
+    # cut off with "…", which ascii and cp1252 consoles can't encode.
     def stage(self, name):
         self.clear()
         self.index += 1
-        console.print(
-            Rule(
-                f"[bold blue]{STAGE} Stage {self.index} of {self.total} {SEP} "
-                f"{escape(name)}",
-                align="left",
-            )
-        )
+        heading = f"{STAGE} Stage {self.index} of {self.total} {SEP} {name}"
+        console.print(Text(heading, style="bold blue"))
+        console.print(Rule(characters=RULE, style="blue"))
 
     def finish(self, ok=True):
         self.clear()
@@ -111,7 +109,8 @@ class Wizard:
             if ok
             else (f"{WARN} Finished with steps left", "yellow")
         )
-        console.print(Rule(f"[bold]{title}", style=style, align="left"))
+        console.print(Text(title, style=f"bold {style}"))
+        console.print(Rule(characters=RULE, style=style))
         for key, path in self.written:
             note(f"wrote {key} {ARROW} {path}")
         if self.todo:
@@ -122,38 +121,42 @@ class Wizard:
     def write_env(self, path, key, value):
         write_env(path, key, value)
         self.written.append((key, str(path)))
-        console.print(f"  [green]{CHECK} wrote[/] {key} {ARROW} {escape(str(path))}")
+        console.print(
+            Text.assemble("  ", (f"{CHECK} wrote", "green"), f" {key} {ARROW} {path}")
+        )
 
 
+# Message text goes in as plain Text, never markup, so it prints exactly as
+# given: no escaping, and [tags], :emoji: codes, and backslashes stay literal.
 def say(msg):
-    console.print(f"  {escape(str(msg))}")
+    console.print(Text.assemble("  ", str(msg)))
 
 
 def step(msg):
-    console.print(f"  [blue]{BULLET}[/] {escape(str(msg))}")
+    console.print(Text.assemble("  ", (BULLET, "blue"), " ", str(msg)))
 
 
 def note(msg):
-    console.print(f"  [dim]{escape(str(msg))}[/]")
+    console.print(Text.assemble("  ", (str(msg), "dim")))
 
 
 def warn(msg):
-    console.print(f"  [yellow]{WARN} {escape(str(msg))}[/]")
+    console.print(Text.assemble("  ", (f"{WARN} {msg}", "yellow")))
 
 
 def ok(msg):
-    console.print(f"  [green]{CHECK}[/] {escape(str(msg))}")
+    console.print(Text.assemble("  ", (CHECK, "green"), " ", str(msg)))
 
 
 def die(msg, code=1):
-    err_console.print(f"  [red]{CROSS} {escape(str(msg))}[/]")
+    err_console.print(Text.assemble("  ", (f"{CROSS} {msg}", "red")))
     sys.exit(code)
 
 
 def show_url(url):
     """Print a URL for the human to open. Never launches a browser: these
     wizards often run on a headless machine over ssh."""
-    console.print(f"  [green]{OPEN} open[/] {escape(str(url))}")
+    console.print(Text.assemble("  ", (f"{OPEN} open", "green"), " ", str(url)))
 
 
 def status(msg):
@@ -164,7 +167,7 @@ def status(msg):
 
     Never prompt inside it: the live display redraws over the prompt
     (https://github.com/Textualize/rich/discussions/1641)."""
-    return console.status(escape(str(msg)), spinner=SPINNER)
+    return console.status(Text(str(msg)), spinner=SPINNER)
 
 
 def _require_terminal():

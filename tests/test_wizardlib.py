@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import io
 import os
@@ -214,16 +215,26 @@ class TTYBuffer(io.StringIO):
 
 
 class LiteralLineTests(unittest.TestCase):
-    """Text a user copies prints literally on one physical line at width 80."""
+    """Text a user copies prints exactly as given, on one physical line."""
 
-    CMD = "ssh host 'cd ~/" + "a" * 77 + " && make' && scp -p ~/" + "b" * 80 + " host:"
+    CMD = (
+        "ssh host 'cd ~/app && make' && curl -s \"https://e.com/api?a=1&b=2&c=3\" "
+        "&& scp -p ~/" + "a" * 111 + " host:"
+    )
+    MESSAGES = (
+        CMD,
+        "brew install foo \\",
+        "brew install foo \\\\",
+        "brew install foo \\\\\\",
+        "[bold]not markup[/] and [/] :key: [b]",
+    )
 
-    def load(self):
-        """A fresh library on an 80-column terminal, as a wizard would see it."""
-        out = TTYBuffer()
+    def load(self, width, out=None):
+        """A fresh library on a `width`-column terminal, as a wizard sees it."""
+        out = out or TTYBuffer()
         spec = importlib.util.spec_from_file_location("wizardlib_lines", w.__file__)
         lib = importlib.util.module_from_spec(spec)
-        env = {"COLUMNS": "80", "TERM": "xterm-256color"}
+        env = {"COLUMNS": str(width), "TERM": "xterm-256color"}
         with (
             mock.patch.dict(os.environ, env),
             mock.patch.object(sys, "stdout", out),
@@ -233,44 +244,94 @@ class LiteralLineTests(unittest.TestCase):
             spec.loader.exec_module(lib)
         return lib, out
 
-    def lines(self, out):
-        return re.sub(r"\x1b\[[0-9;]*m", "", out.getvalue()).splitlines()
-
-    def test_messages_and_summary_never_wrap(self):
-        self.assertEqual(len(self.CMD), 200)
-        lib, out = self.load()
+    def capture(self, lib, out, fn):
+        out.seek(0)
+        out.truncate()
         with (
             mock.patch.object(sys, "stdout", out),
             mock.patch.object(sys, "stderr", out),
+            contextlib.suppress(SystemExit),
         ):
-            for helper in (lib.say, lib.step, lib.note, lib.warn, lib.ok, lib.show_url):
-                helper(self.CMD)
-            with self.assertRaises(SystemExit):
-                lib.die(self.CMD)
-            wiz = lib.Wizard("T", 1)
-            wiz.written.append(("KEY", "/" + "p" * 200))
-            wiz.todo.append(self.CMD)
-            wiz.finish(ok=False)
-        lines = self.lines(out)
-        hits = [line for line in lines if self.CMD in line]
-        self.assertEqual(len(hits), 8, lines)
-        written = [line for line in lines if "p" * 200 in line]
-        self.assertEqual(len(written), 1, lines)
-        for line in hits + written:
-            self.assertNotIn("│", line)
-        # Nothing else: no wrapped fragments of the long text.
-        self.assertFalse([x for x in lines if "aaaa" in x and self.CMD not in x])
+            fn()
+        return out.getvalue()
 
-    def test_message_text_is_not_restyled(self):
-        lib, out = self.load()
-        msg = (
-            f"Project ID: {lib.BOLD}abc-123{lib.RESET}"
-            " port 8080 /tmp/x https://e.com set FOO=:key: [b]"
-        )
-        with mock.patch.object(sys, "stdout", out):
-            lib.say(msg)
+    def plain(self, text):
+        return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+    def helpers(self, lib):
+        """Each output path with the exact text it should print before msg."""
+        return {
+            "say": (lib.say, "  "),
+            "step": (lib.step, f"  {lib.BULLET} "),
+            "note": (lib.note, "  "),
+            "warn": (lib.warn, f"  {lib.WARN} "),
+            "ok": (lib.ok, f"  {lib.CHECK} "),
+            "die": (lib.die, f"  {lib.CROSS} "),
+            "show_url": (lib.show_url, f"  {lib.OPEN} open "),
+        }
+
+    def test_every_helper_prints_the_exact_text_on_one_line(self):
+        self.assertEqual(len(self.CMD), 200)
+        for width in (80, 40):
+            lib, out = self.load(width)
+            for name, (fn, prefix) in self.helpers(lib).items():
+                for msg in self.MESSAGES:
+                    with self.subTest(width=width, helper=name, msg=msg[:30]):
+                        got = self.capture(lib, out, lambda: fn(msg))
+                        self.assertEqual(self.plain(got), f"{prefix}{msg}\n")
+
+    def test_summary_lines_print_the_exact_text_on_one_line(self):
+        for width in (80, 40):
+            lib, out = self.load(width)
+            for msg in self.MESSAGES:
+                with self.subTest(width=width, msg=msg[:30]):
+                    wiz = lib.Wizard("T", 1)
+                    wiz.written.append(("KEY", msg))
+                    wiz.todo.append(msg)
+                    lines = self.plain(
+                        self.capture(lib, out, lambda: wiz.finish(ok=False))
+                    ).splitlines()
+                    self.assertIn(f"  wrote KEY {lib.ARROW} {msg}", lines)
+                    self.assertIn(f"    - {msg}", lines)
+                    self.assertFalse([x for x in lines if "│" in x or "|" in x])
+
+    def test_ansi_constants_in_a_message_still_render(self):
+        lib, out = self.load(80)
         self.assertEqual(lib.BOLD, "\x1b[1m")
-        self.assertEqual(out.getvalue(), f"  {msg}\n")
+        msg = f"Project ID: {lib.BOLD}abc-123{lib.RESET} port 8080 /tmp/x"
+        self.assertEqual(self.capture(lib, out, lambda: lib.say(msg)), f"  {msg}\n")
+        for name, (fn, prefix) in self.helpers(lib).items():
+            with self.subTest(helper=name):
+                got = self.capture(lib, out, lambda: fn(msg))
+                self.assertIn(f"{lib.BOLD}abc-123{lib.RESET}", got)
+                self.assertEqual(self.plain(got), self.plain(f"{prefix}{msg}\n"))
+
+    def test_narrow_consoles_keep_long_headings_whole(self):
+        name = "A stage name that is much longer than the thirty columns"
+        for encoding in ("ascii", "cp1252"):
+            for width in (30, 10):
+                with self.subTest(encoding=encoding, width=width):
+                    stream = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+                    lib, out = self.load(width, stream)
+                    with (
+                        mock.patch.object(sys, "stdout", out),
+                        mock.patch.object(sys, "stderr", out),
+                        mock.patch.object(lib, "_require_terminal"),
+                        mock.patch.object(lib, "pause"),
+                    ):
+                        wiz = lib.Wizard(name, 3, intro=[name])
+                        wiz.banner()
+                        wiz.stage(name)
+                        wiz.finish(ok=False)
+                        wiz.finish(ok=True)
+                    out.flush()
+                    lines = self.plain(out.buffer.getvalue().decode(encoding))
+                    lines = lines.splitlines()
+                    self.assertIn(name, lines)  # banner title
+                    self.assertIn(f"> Stage 1 of 3 - {name}", lines)
+                    self.assertIn("! Finished with steps left", lines)
+                    self.assertIn("ok Done", lines)
+                    self.assertIn("-" * width, lines)
 
 
 class StatusTests(unittest.TestCase):
