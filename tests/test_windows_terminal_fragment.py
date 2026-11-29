@@ -37,8 +37,12 @@ class WindowsTerminalFragmentTests(unittest.TestCase):
             # No blank border or scrollbar strip around the text.
             self.assertEqual(profile["padding"], "0")
             self.assertEqual(profile["scrollbarState"], "hidden")
-            # Starship prompt icons need a Nerd Font.
-            self.assertEqual(profile["font"], {"face": "JetBrainsMono Nerd Font"})
+            # Starship prompt icons need a Nerd Font. It lacks U+23FA (Claude
+            # Code's status dot), which Windows would otherwise draw as a color
+            # emoji from Segoe UI Emoji; Segoe UI Symbol has a monochrome one.
+            self.assertEqual(
+                profile["font"], {"face": "JetBrainsMono Nerd Font, Segoe UI Symbol"}
+            )
 
 
 if __name__ == "__main__":

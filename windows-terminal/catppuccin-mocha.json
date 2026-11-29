@@ -30,21 +30,21 @@
       "colorScheme": "Catppuccin Mocha",
       "padding": "0",
       "scrollbarState": "hidden",
-      "font": { "face": "JetBrainsMono Nerd Font" }
+      "font": { "face": "JetBrainsMono Nerd Font, Segoe UI Symbol" }
     },
     {
       "updates": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}",
       "colorScheme": "Catppuccin Mocha",
       "padding": "0",
       "scrollbarState": "hidden",
-      "font": { "face": "JetBrainsMono Nerd Font" }
+      "font": { "face": "JetBrainsMono Nerd Font, Segoe UI Symbol" }
     },
     {
       "updates": "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}",
       "colorScheme": "Catppuccin Mocha",
       "padding": "0",
       "scrollbarState": "hidden",
-      "font": { "face": "JetBrainsMono Nerd Font" }
+      "font": { "face": "JetBrainsMono Nerd Font, Segoe UI Symbol" }
     }
   ]
 }
