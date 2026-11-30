@@ -3,16 +3,18 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -785,21 +787,23 @@ class LinkTests(unittest.TestCase):
             "AppData/Roaming" if os.name == "nt" else ".config"
         ) / "herdr/config.toml"
         self.assertFalse(native.is_symlink())
-        self.assertEqual(native.read_bytes(), (self.repo / "herdr/config.toml").read_bytes())
+        self.assertEqual(native.read_bytes(), self.native_herdr_config())
 
     def test_herdr_overlay_adds_shell_and_keys(self):
         self.write(self.overlay / "herdr.home.toml", (
             '[terminal]\ndefault_shell = "example-shell"\n\n'
-            '[keys]\nnext_agent = "prefix+a"\n\n'
+            '[keys]\nnext_agent = "prefix+n"\n\n'
             '[[keys.command]]\nkey = "prefix+alt+g"\ntype = "popup"\n'
             'command = "example \\"tool\\""\n'
         ))
         for platform in ("windows", "linux"):
             _, config = self.herdr_plan(platform, self.overlay)
             self.assertEqual(config["terminal"]["default_shell"], "example-shell")
-            self.assertEqual(config["keys"]["next_agent"], "prefix+a")
+            self.assertEqual(config["keys"]["next_agent"], "prefix+n")
             self.assertEqual(config["keys"]["last_pane"], "prefix+shift+o")
-            self.assertEqual(config["keys"]["command"][0]["command"], 'example "tool"')
+            commands = {c["key"]: c["command"] for c in config["keys"]["command"]}
+            self.assertEqual(commands["prefix+alt+g"], 'example "tool"')
+            self.assertIn("next-waiting.py", commands["prefix+a"])
             shared = tomllib.loads((self.repo / "herdr/config.toml").read_text())
             self.assertEqual(config["ui"], shared["ui"])
             self.assertEqual(config["theme"], shared["theme"])
@@ -812,7 +816,66 @@ class LinkTests(unittest.TestCase):
         native = self.home / (
             "AppData/Roaming" if os.name == "nt" else ".config"
         ) / "herdr/config.toml"
-        self.assertEqual(native.read_bytes(), (self.repo / "herdr/config.toml").read_bytes())
+        self.assertEqual(native.read_bytes(), self.native_herdr_config())
+
+    def test_herdr_overlay_key_command_replaces_shared_binding_on_same_key(self):
+        self.write(self.overlay / "herdr.home.toml", (
+            '[[keys.command]]\nkey = "prefix+a"\ntype = "shell"\ncommand = "example"\n'
+        ))
+        _, config = self.herdr_plan("linux", self.overlay)
+        commands = [(c["key"], c["command"]) for c in config["keys"]["command"]]
+        self.assertEqual([k for k, _ in commands].count("prefix+a"), 1)
+        self.assertIn(("prefix+a", "example"), commands)
+        self.assertIn("prefix+/", [k for k, _ in commands])
+
+    def test_herdr_key_commands_run_shared_scripts_with_linking_python(self):
+        windows = lambda s: f'"{s}"'
+        for platform, quote, wrap in (
+            # cmd.exe /c strips the outer pair, leaving the two quoted paths.
+            ("windows", windows, windows),
+            ("linux", shlex.quote, lambda s: s),
+        ):
+            for overlay in (None, self.overlay):
+                _, config = self.herdr_plan(platform, overlay)
+                commands = {c["key"]: c for c in config["keys"]["command"]}
+                for key, kind, script in (
+                    ("prefix+a", "shell", "next-waiting.py"),
+                    ("prefix+/", "popup", "find-session.py"),
+                ):
+                    self.assertEqual(commands[key]["type"], kind)
+                    self.assertEqual(
+                        commands[key]["command"],
+                        wrap(f"{quote(sys.executable)} {quote(f'{self.repo}/herdr/{script}')}"),
+                    )
+                # Exercise the merged path too, which rewrites the TOML.
+                self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "terminal"\n')
+        for script in ("next-waiting.py", "find-session.py"):
+            self.assertTrue((ROOT / "herdr" / script).is_file())
+
+    @unittest.skipUnless(os.name == "nt", "herdr runs key commands through cmd.exe on Windows")
+    def test_herdr_key_command_runs_under_cmd_from_path_with_space(self):
+        repo = self.base / "with space"
+        shutil.copytree(self.repo, repo)
+        self.write(repo / "herdr/next-waiting.py", "print('ran next-waiting')\n")
+        config = tomllib.loads(link.herdr_config(repo, None, "home", "windows").decode())
+        command = config["keys"]["command"][0]["command"]
+        # A string is passed to CreateProcess verbatim, as herdr does.
+        result = subprocess.run(
+            f"cmd.exe /d /c {command}", capture_output=True, text=True, check=False
+        )
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "ran next-waiting"), result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Windows paths can't contain these characters")
+    def test_herdr_key_commands_quote_unusual_checkout_paths(self):
+        repo = self.base / "o'brien $(touch x) \"q\" `y`"
+        shutil.copytree(self.repo, repo)
+        config = tomllib.loads(link.herdr_config(repo, None, "home", "linux").decode())
+        words = shlex.split(config["keys"]["command"][0]["command"])
+        self.assertEqual(words, [sys.executable, f"{repo}/herdr/next-waiting.py"])
+
+    def native_herdr_config(self):
+        platform = "windows" if os.name == "nt" else sys.platform
+        return link.herdr_config(self.repo, None, "home", platform)
 
     def test_herdr_os_overlay_applies_after_profile_overlay(self):
         self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "system"\n')

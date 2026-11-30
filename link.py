@@ -485,11 +485,17 @@ def overlay_rules(overlay, name):
 
 
 def merge_tables(base, extra):
-    """Merge TOML tables recursively; any other overlay value replaces the shared one."""
+    """Merge TOML tables recursively and append arrays of tables, where an
+    overlay entry replaces a shared one with the same "key" (a keybinding);
+    any other overlay value replaces the shared one."""
     merged = dict(base)
+    is_table_list = lambda v: isinstance(v, list) and v and all(isinstance(i, dict) for i in v)
     for key, value in extra.items():
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
             value = merge_tables(merged[key], value)
+        elif is_table_list(value) and is_table_list(merged.get(key)):
+            taken = {item.get("key") for item in value} - {None}
+            value = [item for item in merged[key] if item.get("key") not in taken] + value
         merged[key] = value
     return merged
 
@@ -540,7 +546,20 @@ def herdr_config(repo, overlay, profile, platform):
     herdr.<profile>.toml and then herdr.<profile>.<platform>.toml."""
     import tomllib
 
-    shared = (repo / "herdr/config.toml").read_bytes()
+    # Key commands run through cmd.exe on Windows and /bin/sh elsewhere, so
+    # the shared file names the linking Python and checkout by placeholder.
+    # Windows paths can't contain a double quote. cmd.exe /c drops the first
+    # and last quote of a command that starts with one, so wrap it once more.
+    quote = (lambda s: f'"{s}"') if platform == "windows" else shlex.quote
+    merged = tomllib.loads((repo / "herdr/config.toml").read_text(encoding="utf-8"))
+    for command in merged.get("keys", {}).get("command", []):
+        filled = re.sub(
+            r"\{dotfiles\}(\S*)",
+            lambda m: quote(str(repo) + m.group(1)),
+            command["command"].replace("{python}", quote(sys.executable)),
+        )
+        if filled != command["command"]:
+            command["command"] = f'"{filled}"' if platform == "windows" else filled
     extras = [
         path
         for path in (
@@ -549,9 +568,6 @@ def herdr_config(repo, overlay, profile, platform):
         )
         if path.is_file()
     ] if overlay else []
-    if not extras:
-        return shared
-    merged = tomllib.loads(shared.decode("utf-8"))
     for extra in extras:
         try:
             merged = merge_tables(merged, tomllib.loads(extra.read_text(encoding="utf-8")))
