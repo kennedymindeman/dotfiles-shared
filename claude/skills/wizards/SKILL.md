@@ -18,7 +18,7 @@ A wizard covers only the steps that need my hands: a sign-in, a passkey or MFA t
 
 ## Shared library
 
-Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.config/dotfiles/wizardlib.py` (stdlib only), so all wizards look the same. Import it with `sys.path.insert(0, os.path.expanduser("~/.config/dotfiles"))`, then `import wizardlib as w`. Where that file is missing, build the same flow by hand with the stdlib: one cleared screen per stage, `getpass` for secrets, files written at mode 600, and a closing summary.
+Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.config/dotfiles/wizardlib.py` (stdlib only), so all wizards look the same. Import it with `sys.path.insert(0, str(Path.home() / ".config/dotfiles"))`, then `import wizardlib as w`. Where that file is missing, build the same flow by hand with the stdlib: one cleared screen per stage, `getpass` for secrets, files written at mode 600, and a closing summary.
 
 ```python
 #!/usr/bin/env -S uv run --script
@@ -26,13 +26,13 @@ Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.con
 # requires-python = ">=3.12"
 # dependencies = []
 # ///
-import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.expanduser("~/.config/dotfiles"))
+sys.path.insert(0, str(Path.home() / ".config/dotfiles"))
 import wizardlib as w
 
-ENV = os.path.expanduser("~/.config/example/example.env")
+ENV = Path.home() / ".config/example/example.env"
 URL = "https://example.com/settings/keys"
 
 wiz = w.Wizard("Example API key", 2, intro=[f"Saves EXAMPLE_API_KEY to {ENV}"])
