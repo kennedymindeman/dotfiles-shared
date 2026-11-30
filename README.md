@@ -186,6 +186,18 @@ and removed from the user environment before switching. Backups can contain pers
 settings, so migrating an existing personal account does not sanitize that account.
 Restart shells, tmux servers, and agent sessions after migration to clear loaded code.
 
+## Use the herdr keys
+
+The shared herdr config adds two keys. Both run scripts in `herdr/` from this
+checkout with `python3`, or `python` on Windows.
+
+| Key | Action |
+| --- | --- |
+| `prefix+a` | Focus the next agent waiting on you: blocked agents first, then finished ones, newest finish first. Repeat presses cycle. |
+| `prefix+/` | Prompt for a word, search the titles and conversations of Copilot sessions open in herdr, pick one in fzf with snippet previews, and focus its tab. |
+
+An overlay `[[keys.command]]` with the same `key` replaces either binding.
+
 ## Add a private overlay
 
 Keep common configuration here and environment-specific additions in separate
@@ -234,7 +246,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 | `zshrc.<profile>`, `bashrc.<profile>` | Sourced after the corresponding shared shell setup on Unix |
 | `tmux.<profile>.conf` | Sourced after shared tmux on Unix |
 | `powershell/profile.<profile>.ps1` | Sourced after shared PowerShell setup on Windows |
-| `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, other values replace), e.g. `terminal.default_shell` and `[[keys.command]]`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
+| `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, arrays of tables such as `[[keys.command]]` append and an entry with the same `key` replaces the shared one, other values replace), e.g. `terminal.default_shell`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
 | `copilot/subagents.json` | Merged subagent fields; unchanged owned fields removed when no longer configured |
 | `copilot/sensitive.json` | Extra secrets for Copilot, e.g. `{"env": ["EXAMPLE_TOKEN"], "paths": [".config/example"]}`; `env` names join `--secret-env-vars`, home-relative `/`-separated `paths` join the sandbox deny list and launch refusal; invalid files fail linking and refuse launch |
 

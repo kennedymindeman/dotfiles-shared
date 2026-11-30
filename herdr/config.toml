@@ -23,6 +23,22 @@ peach = "#fab387"
 [keys]
 last_pane = "prefix+shift+o"
 
+# link.py fills in the platform's Python command and this checkout's path
+# in the commands below. Literal strings keep Windows backslashes intact.
+[[keys.command]]
+key = "prefix+a"
+type = "shell"
+command = '{python} "{dotfiles}/herdr/next-waiting.py"'
+description = "focus next agent waiting on you"
+
+[[keys.command]]
+key = "prefix+/"
+type = "popup"
+command = '{python} "{dotfiles}/herdr/find-session.py"'
+description = "find a Copilot session"
+width = "90%"
+height = "85%"
+
 [ui]
 # Herdr clamps sidebar_width to sidebar_max_width (36 by default).
 sidebar_width = 44

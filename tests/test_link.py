@@ -8,11 +8,12 @@ import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -785,7 +786,7 @@ class LinkTests(unittest.TestCase):
             "AppData/Roaming" if os.name == "nt" else ".config"
         ) / "herdr/config.toml"
         self.assertFalse(native.is_symlink())
-        self.assertEqual(native.read_bytes(), (self.repo / "herdr/config.toml").read_bytes())
+        self.assertEqual(native.read_bytes(), self.native_herdr_config())
 
     def test_herdr_overlay_adds_shell_and_keys(self):
         self.write(self.overlay / "herdr.home.toml", (
@@ -799,7 +800,9 @@ class LinkTests(unittest.TestCase):
             self.assertEqual(config["terminal"]["default_shell"], "example-shell")
             self.assertEqual(config["keys"]["next_agent"], "prefix+a")
             self.assertEqual(config["keys"]["last_pane"], "prefix+shift+o")
-            self.assertEqual(config["keys"]["command"][0]["command"], 'example "tool"')
+            commands = {c["key"]: c["command"] for c in config["keys"]["command"]}
+            self.assertEqual(commands["prefix+alt+g"], 'example "tool"')
+            self.assertIn("next-waiting.py", commands["prefix+a"])
             shared = tomllib.loads((self.repo / "herdr/config.toml").read_text())
             self.assertEqual(config["ui"], shared["ui"])
             self.assertEqual(config["theme"], shared["theme"])
@@ -812,7 +815,45 @@ class LinkTests(unittest.TestCase):
         native = self.home / (
             "AppData/Roaming" if os.name == "nt" else ".config"
         ) / "herdr/config.toml"
-        self.assertEqual(native.read_bytes(), (self.repo / "herdr/config.toml").read_bytes())
+        self.assertEqual(native.read_bytes(), self.native_herdr_config())
+
+    def test_herdr_overlay_key_command_replaces_shared_binding_on_same_key(self):
+        self.write(self.overlay / "herdr.home.toml", (
+            '[[keys.command]]\nkey = "prefix+a"\ntype = "shell"\ncommand = "example"\n'
+        ))
+        _, config = self.herdr_plan("linux", self.overlay)
+        commands = [(c["key"], c["command"]) for c in config["keys"]["command"]]
+        self.assertEqual([k for k, _ in commands].count("prefix+a"), 1)
+        self.assertIn(("prefix+a", "example"), commands)
+        self.assertIn("prefix+/", [k for k, _ in commands])
+
+    def test_herdr_key_commands_run_shared_scripts_with_platform_python(self):
+        for platform, python in (("windows", "python"), ("linux", "python3")):
+            for overlay in (None, self.overlay):
+                _, config = self.herdr_plan(platform, overlay)
+                commands = {c["key"]: c for c in config["keys"]["command"]}
+                self.assertEqual(commands["prefix+a"]["type"], "shell")
+                self.assertEqual(
+                    commands["prefix+a"]["command"],
+                    f'{python} "{self.repo}/herdr/next-waiting.py"',
+                )
+                self.assertEqual(commands["prefix+/"]["type"], "popup")
+                self.assertEqual(
+                    commands["prefix+/"]["command"],
+                    f'{python} "{self.repo}/herdr/find-session.py"',
+                )
+                # Exercise the merged path too, which rewrites the TOML.
+                self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "terminal"\n')
+        for script in ("next-waiting.py", "find-session.py"):
+            self.assertTrue((ROOT / "herdr" / script).is_file())
+
+    def test_herdr_rejects_checkout_path_with_single_quote(self):
+        with self.assertRaisesRegex(ValueError, "checkout path"):
+            link.herdr_config(self.base / "it's", None, "home", "linux")
+
+    def native_herdr_config(self):
+        platform = "windows" if os.name == "nt" else sys.platform
+        return link.herdr_config(self.repo, None, "home", platform)
 
     def test_herdr_os_overlay_applies_after_profile_overlay(self):
         self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "system"\n')
