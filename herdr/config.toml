@@ -23,18 +23,18 @@ peach = "#fab387"
 [keys]
 last_pane = "prefix+shift+o"
 
-# link.py fills in the platform's Python command and this checkout's path
-# in the commands below. Literal strings keep Windows backslashes intact.
+# link.py fills in the linking Python and this checkout's path, quoted for
+# cmd.exe on Windows and /bin/sh elsewhere.
 [[keys.command]]
 key = "prefix+a"
 type = "shell"
-command = '{python} "{dotfiles}/herdr/next-waiting.py"'
+command = "{python} {dotfiles}/herdr/next-waiting.py"
 description = "focus next agent waiting on you"
 
 [[keys.command]]
 key = "prefix+/"
 type = "popup"
-command = '{python} "{dotfiles}/herdr/find-session.py"'
+command = "{python} {dotfiles}/herdr/find-session.py"
 description = "find a Copilot session"
 width = "90%"
 height = "85%"

@@ -9,6 +9,7 @@ the picked pane's tab.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -21,24 +22,31 @@ HIGHLIGHT = "\033[1;33m{}\033[0m"
 
 
 def herdr(*args):
-    result = subprocess.run([HERDR, *args], capture_output=True, text=True, check=True)
+    result = subprocess.run([HERDR, *args], capture_output=True, encoding="utf-8", check=True)
     return json.loads(result.stdout)["result"]
+
+
+def quote(path):
+    """Quote a path for the shell fzf runs its preview in."""
+    return f'"{path}"' if os.name == "nt" else shlex.quote(str(path))
 
 
 def messages(session_dir):
     """Yield the text of user and assistant messages in a Copilot session."""
     try:
-        with open(session_dir / "events.jsonl", encoding="utf-8") as events:
+        # errors="replace": Copilot may be mid-way through writing a character.
+        with open(session_dir / "events.jsonl", encoding="utf-8", errors="replace") as events:
             for line in events:
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue  # A line Copilot is still writing.
-                if event.get("type") in ("user.message", "assistant.message"):
-                    content = event.get("data", {}).get("content")
+                data = event.get("data") if isinstance(event, dict) else None
+                if isinstance(data, dict) and event.get("type") in ("user.message", "assistant.message"):
+                    content = data.get("content")
                     if isinstance(content, str):
                         yield content
-    except FileNotFoundError:
+    except OSError:
         return
 
 
@@ -47,7 +55,8 @@ def snippets(text, pattern):
     flat = " ".join(text.split())
     found = []
     for match in pattern.finditer(flat):
-        start = max(0, match.start() - (SNIPPET - len(match.group())) // 2)
+        centered = match.start() - (SNIPPET - len(match.group())) // 2
+        start = max(0, min(centered, len(flat) - SNIPPET))
         excerpt = flat[start : start + SNIPPET]
         found.append(pattern.sub(lambda m: HIGHLIGHT.format(m.group()), excerpt))
     return found
@@ -61,7 +70,8 @@ def search(panes, word, state_dir):
         session = pane.get("agent_session") or {}
         if session.get("agent") != "copilot" or not session.get("value"):
             continue
-        title = pane.get("terminal_title_stripped") or pane.get("terminal_title") or ""
+        # One line per pane: fzf reads a newline in a title as a new entry.
+        title = " ".join((pane.get("terminal_title_stripped") or pane.get("terminal_title") or "").split())
         found = [
             s for text in messages(state_dir / session["value"]) for s in snippets(text, pattern)
         ]
@@ -72,7 +82,7 @@ def search(panes, word, state_dir):
                 "title": title or pane["pane_id"],
                 "title_hit": title_hit,
                 "hits": len(found),
-                "snippets": found[:MAX_SNIPPETS],
+                "snippets": found[:MAX_SNIPPETS] or ["(matches the title only)"],
             })
     results.sort(key=lambda r: (not r["title_hit"], -r["hits"]))
     return results
@@ -88,11 +98,12 @@ def pick(results):
         lines = "".join(
             f"{i}\t{r['title']}  ({r['hits']} hits)\n" for i, r in enumerate(results)
         )
-        preview = f'"{sys.executable}" "{Path(__file__).resolve()}" --preview "{data.name}" {{1}}'
+        script = Path(__file__).resolve()
+        preview = f"{quote(sys.executable)} {quote(script)} --preview {quote(data.name)} {{1}}"
         chosen = subprocess.run(
             ["fzf", "--ansi", "--delimiter", "\t", "--with-nth", "2..",
              "--preview", preview, "--preview-window", "down,60%,wrap"],
-            input=lines, stdout=subprocess.PIPE, text=True, check=False,
+            input=lines, stdout=subprocess.PIPE, encoding="utf-8", check=False,
         ).stdout
     finally:
         os.unlink(data.name)
@@ -108,7 +119,7 @@ def main():
     word = input("Search Copilot sessions: ").strip()
     if not word:
         return
-    state_dir = Path.home() / ".copilot/session-state"
+    state_dir = Path(os.environ.get("COPILOT_HOME", Path.home() / ".copilot")) / "session-state"
     results = search(herdr("pane", "list")["panes"], word, state_dir)
     if not results:
         input(f"No Copilot session mentions {word!r}. Press Enter to close.")

@@ -13,7 +13,7 @@ HERDR = os.environ.get("HERDR_BIN_PATH", "herdr")
 
 
 def herdr(*args):
-    result = subprocess.run([HERDR, *args], capture_output=True, text=True, check=True)
+    result = subprocess.run([HERDR, *args], capture_output=True, encoding="utf-8", check=True)
     return json.loads(result.stdout)["result"]
 
 

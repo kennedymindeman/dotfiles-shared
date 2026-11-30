@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -791,14 +792,14 @@ class LinkTests(unittest.TestCase):
     def test_herdr_overlay_adds_shell_and_keys(self):
         self.write(self.overlay / "herdr.home.toml", (
             '[terminal]\ndefault_shell = "example-shell"\n\n'
-            '[keys]\nnext_agent = "prefix+a"\n\n'
+            '[keys]\nnext_agent = "prefix+n"\n\n'
             '[[keys.command]]\nkey = "prefix+alt+g"\ntype = "popup"\n'
             'command = "example \\"tool\\""\n'
         ))
         for platform in ("windows", "linux"):
             _, config = self.herdr_plan(platform, self.overlay)
             self.assertEqual(config["terminal"]["default_shell"], "example-shell")
-            self.assertEqual(config["keys"]["next_agent"], "prefix+a")
+            self.assertEqual(config["keys"]["next_agent"], "prefix+n")
             self.assertEqual(config["keys"]["last_pane"], "prefix+shift+o")
             commands = {c["key"]: c["command"] for c in config["keys"]["command"]}
             self.assertEqual(commands["prefix+alt+g"], 'example "tool"')
@@ -827,29 +828,32 @@ class LinkTests(unittest.TestCase):
         self.assertIn(("prefix+a", "example"), commands)
         self.assertIn("prefix+/", [k for k, _ in commands])
 
-    def test_herdr_key_commands_run_shared_scripts_with_platform_python(self):
-        for platform, python in (("windows", "python"), ("linux", "python3")):
+    def test_herdr_key_commands_run_shared_scripts_with_linking_python(self):
+        for platform, quote in (("windows", lambda s: f'"{s}"'), ("linux", shlex.quote)):
             for overlay in (None, self.overlay):
                 _, config = self.herdr_plan(platform, overlay)
                 commands = {c["key"]: c for c in config["keys"]["command"]}
-                self.assertEqual(commands["prefix+a"]["type"], "shell")
-                self.assertEqual(
-                    commands["prefix+a"]["command"],
-                    f'{python} "{self.repo}/herdr/next-waiting.py"',
-                )
-                self.assertEqual(commands["prefix+/"]["type"], "popup")
-                self.assertEqual(
-                    commands["prefix+/"]["command"],
-                    f'{python} "{self.repo}/herdr/find-session.py"',
-                )
+                for key, kind, script in (
+                    ("prefix+a", "shell", "next-waiting.py"),
+                    ("prefix+/", "popup", "find-session.py"),
+                ):
+                    self.assertEqual(commands[key]["type"], kind)
+                    self.assertEqual(
+                        commands[key]["command"],
+                        f"{quote(sys.executable)} {quote(f'{self.repo}/herdr/{script}')}",
+                    )
                 # Exercise the merged path too, which rewrites the TOML.
                 self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "terminal"\n')
         for script in ("next-waiting.py", "find-session.py"):
             self.assertTrue((ROOT / "herdr" / script).is_file())
 
-    def test_herdr_rejects_checkout_path_with_single_quote(self):
-        with self.assertRaisesRegex(ValueError, "checkout path"):
-            link.herdr_config(self.base / "it's", None, "home", "linux")
+    @unittest.skipIf(os.name == "nt", "Windows paths can't contain these characters")
+    def test_herdr_key_commands_quote_unusual_checkout_paths(self):
+        repo = self.base / "o'brien $(touch x) \"q\" `y`"
+        shutil.copytree(self.repo, repo)
+        config = tomllib.loads(link.herdr_config(repo, None, "home", "linux").decode())
+        words = shlex.split(config["keys"]["command"][0]["command"])
+        self.assertEqual(words, [sys.executable, f"{repo}/herdr/next-waiting.py"])
 
     def native_herdr_config(self):
         platform = "windows" if os.name == "nt" else sys.platform

@@ -102,6 +102,28 @@ class FindSessionTests(unittest.TestCase):
     def test_missing_session_file_is_no_match(self):
         self.assertEqual(find_session.search([self.pane("t1", "x", "gone")], "word", self.state), [])
 
+    def test_malformed_events_are_skipped(self):
+        directory = self.state / "bad"
+        directory.mkdir()
+        (directory / "events.jsonl").write_bytes(
+            b'[1]\n"text"\n{"type": "user.message", "data": "x"}\n'
+            b'{"type": "user.message", "data": {"content": "word here"}}\n'
+            b'{"type": "user.message", "data": {"content": "word \xe2\x80'
+        )
+        [result] = find_session.search([self.pane("t1", "x", "bad")], "word", self.state)
+        self.assertEqual(result["hits"], 1)
+
+    def test_title_only_match_has_a_preview_and_one_line_title(self):
+        [result] = find_session.search([self.pane("t1", "Word\nfake\tline", "none")], "word", self.state)
+        self.assertEqual(result["title"], "Word fake line")
+        self.assertEqual(result["snippets"], ["(matches the title only)"])
+
+    def test_snippet_near_the_end_keeps_full_length(self):
+        pattern = find_session.re.compile("end")
+        [snippet] = find_session.snippets("x" * 200 + " end", pattern)
+        plain = find_session.re.sub(r"\033\[[0-9;]*m", "", snippet)
+        self.assertEqual(len(plain), find_session.SNIPPET)
+
 
 if __name__ == "__main__":
     unittest.main()

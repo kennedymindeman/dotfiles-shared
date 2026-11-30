@@ -546,16 +546,17 @@ def herdr_config(repo, overlay, profile, platform):
     herdr.<profile>.toml and then herdr.<profile>.<platform>.toml."""
     import tomllib
 
-    # Key commands run through cmd.exe on Windows and /bin/sh elsewhere, so a
-    # script path can't be written portably in the shared file itself.
-    if "'" in str(repo):
-        raise ValueError(f"herdr key commands can't quote a checkout path containing ': {repo}")
-    shared = (
-        (repo / "herdr/config.toml").read_text(encoding="utf-8")
-        .replace("{python}", "python" if platform == "windows" else "python3")
-        .replace("{dotfiles}", str(repo))
-        .encode()
-    )
+    # Key commands run through cmd.exe on Windows and /bin/sh elsewhere, so
+    # the shared file names the linking Python and checkout by placeholder.
+    # Windows paths can't contain a double quote.
+    quote = (lambda s: f'"{s}"') if platform == "windows" else shlex.quote
+    merged = tomllib.loads((repo / "herdr/config.toml").read_text(encoding="utf-8"))
+    for command in merged.get("keys", {}).get("command", []):
+        command["command"] = re.sub(
+            r"\{dotfiles\}(\S*)",
+            lambda m: quote(str(repo) + m.group(1)),
+            command["command"].replace("{python}", quote(sys.executable)),
+        )
     extras = [
         path
         for path in (
@@ -564,9 +565,6 @@ def herdr_config(repo, overlay, profile, platform):
         )
         if path.is_file()
     ] if overlay else []
-    if not extras:
-        return shared
-    merged = tomllib.loads(shared.decode("utf-8"))
     for extra in extras:
         try:
             merged = merge_tables(merged, tomllib.loads(extra.read_text(encoding="utf-8")))
