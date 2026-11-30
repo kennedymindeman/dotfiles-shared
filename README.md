@@ -189,7 +189,7 @@ Restart shells, tmux servers, and agent sessions after migration to clear loaded
 ## Use the herdr keys
 
 The shared herdr config adds two keys. Both run scripts in `herdr/` from this
-checkout with `python3`, or `python` on Windows.
+checkout with the Python that ran the link, so relink after removing that Python.
 
 | Key | Action |
 | --- | --- |

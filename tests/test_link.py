@@ -829,7 +829,12 @@ class LinkTests(unittest.TestCase):
         self.assertIn("prefix+/", [k for k, _ in commands])
 
     def test_herdr_key_commands_run_shared_scripts_with_linking_python(self):
-        for platform, quote in (("windows", lambda s: f'"{s}"'), ("linux", shlex.quote)):
+        windows = lambda s: f'"{s}"'
+        for platform, quote, wrap in (
+            # cmd.exe /c strips the outer pair, leaving the two quoted paths.
+            ("windows", windows, windows),
+            ("linux", shlex.quote, lambda s: s),
+        ):
             for overlay in (None, self.overlay):
                 _, config = self.herdr_plan(platform, overlay)
                 commands = {c["key"]: c for c in config["keys"]["command"]}
@@ -840,12 +845,25 @@ class LinkTests(unittest.TestCase):
                     self.assertEqual(commands[key]["type"], kind)
                     self.assertEqual(
                         commands[key]["command"],
-                        f"{quote(sys.executable)} {quote(f'{self.repo}/herdr/{script}')}",
+                        wrap(f"{quote(sys.executable)} {quote(f'{self.repo}/herdr/{script}')}"),
                     )
                 # Exercise the merged path too, which rewrites the TOML.
                 self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "terminal"\n')
         for script in ("next-waiting.py", "find-session.py"):
             self.assertTrue((ROOT / "herdr" / script).is_file())
+
+    @unittest.skipUnless(os.name == "nt", "herdr runs key commands through cmd.exe on Windows")
+    def test_herdr_key_command_runs_under_cmd_from_path_with_space(self):
+        repo = self.base / "with space"
+        shutil.copytree(self.repo, repo)
+        self.write(repo / "herdr/next-waiting.py", "print('ran next-waiting')\n")
+        config = tomllib.loads(link.herdr_config(repo, None, "home", "windows").decode())
+        command = config["keys"]["command"][0]["command"]
+        # A string is passed to CreateProcess verbatim, as herdr does.
+        result = subprocess.run(
+            f"cmd.exe /d /c {command}", capture_output=True, text=True, check=False
+        )
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "ran next-waiting"), result.stderr)
 
     @unittest.skipIf(os.name == "nt", "Windows paths can't contain these characters")
     def test_herdr_key_commands_quote_unusual_checkout_paths(self):

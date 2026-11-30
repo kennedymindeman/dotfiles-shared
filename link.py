@@ -548,15 +548,18 @@ def herdr_config(repo, overlay, profile, platform):
 
     # Key commands run through cmd.exe on Windows and /bin/sh elsewhere, so
     # the shared file names the linking Python and checkout by placeholder.
-    # Windows paths can't contain a double quote.
+    # Windows paths can't contain a double quote. cmd.exe /c drops the first
+    # and last quote of a command that starts with one, so wrap it once more.
     quote = (lambda s: f'"{s}"') if platform == "windows" else shlex.quote
     merged = tomllib.loads((repo / "herdr/config.toml").read_text(encoding="utf-8"))
     for command in merged.get("keys", {}).get("command", []):
-        command["command"] = re.sub(
+        filled = re.sub(
             r"\{dotfiles\}(\S*)",
             lambda m: quote(str(repo) + m.group(1)),
             command["command"].replace("{python}", quote(sys.executable)),
         )
+        if filled != command["command"]:
+            command["command"] = f'"{filled}"' if platform == "windows" else filled
     extras = [
         path
         for path in (
