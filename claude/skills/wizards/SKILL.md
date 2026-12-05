@@ -18,15 +18,16 @@ A wizard covers only the steps that need my hands: a sign-in, a passkey or MFA t
 
 ## Shared library
 
-Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.config/dotfiles/wizardlib.py` (stdlib only), so all wizards look the same. Import it with `sys.path.insert(0, str(Path.home() / ".config/dotfiles"))`, then `import wizardlib as w`. Where that file is missing, build the same flow by hand with the stdlib: one cleared screen per stage, `getpass` for secrets, files written at mode 600, and a closing summary.
+Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.config/dotfiles/wizardlib.py`, so all wizards look the same. It draws output with rich, prompts with click, and shows select lists with questionary, so wizards require uv: list those three packages in the script's dependency block as in the template. Import it with `sys.path.insert(0, str(Path.home() / ".config/dotfiles"))`, then `import wizardlib as w`. A wizard exits with one line when stdin is not a terminal.
 
 ```python
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = []
+# dependencies = ["click>=8.5,<9", "rich>=15,<16", "questionary>=2.1,<3"]
 # ///
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".config/dotfiles"))
@@ -44,11 +45,16 @@ w.step("Click New key, then copy it.")
 w.pause("Copied? Press Enter")
 
 wiz.stage("Save the key")
+region = w.select("Which region is the key for?", ["us", "eu"])
 key = w.ask_secret("Paste the key (hidden):", w.read_env(ENV, "EXAMPLE_API_KEY"))
 wiz.write_env(ENV, "EXAMPLE_API_KEY", key)  # mode 600
+wiz.write_env(ENV, "EXAMPLE_REGION", region)
+with w.status("Checking the key"):
+    time.sleep(1)  # stand-in for the command that verifies the key
+w.ok("key accepted")
 if not w.confirm("Revoked the old key?"):
     wiz.todo.append(f"revoke the old key at {URL}")
 wiz.finish(ok=not wiz.todo)
 ```
 
-Other helpers: `w.ask` (visible input, Enter keeps the current value), `w.say`, `w.note`, `w.warn`, `w.ok`, `w.die`, and `w.write_secret_file` for key files.
+Other helpers: `w.ask` (visible input, Enter keeps the current value), `w.select` (arrow-key list, returns the chosen value), `w.status` (spinner around a command the wizard runs), `w.say`, `w.note`, `w.warn`, `w.ok`, `w.die`, and `w.write_secret_file` for key files. Never prompt inside `w.status`: the spinner redraws over the prompt. Close the `with` block first, then ask.

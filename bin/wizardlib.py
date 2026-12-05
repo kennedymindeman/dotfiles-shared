@@ -7,19 +7,34 @@ import it from there:
     sys.path.insert(0, os.path.expanduser("~/.config/dotfiles"))
     import wizardlib as w
 
-Stdlib only. Input comes from input()/getpass(), so tests can drive a wizard by
-patching builtins.input and getpass.getpass.
+Needs click, rich, and questionary from the wizard's own uv dependency block.
+Output goes through rich, prompts through click, select lists through
+questionary. Prompts exit with one line when stdin is not a terminal; tests
+drive them by patching `_require_terminal` and feeding input through
+click.testing.CliRunner().isolation(input=...).
 """
 
 from __future__ import annotations
 
-import getpass
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterable
-from typing import NoReturn, Union
+from collections.abc import Callable, Iterable, Sequence
+from typing import NoReturn, TypeVar, Union
+
+import click
+import questionary
+from rich.console import Console
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.status import Status
+from rich.text import Text
+
+# Messages print literally on one physical line so commands and URLs copy
+# whole: no wrapping, no auto-highlighting, no :emoji: codes.
+console = Console(soft_wrap=True, highlight=False, emoji=False)
+err_console = Console(stderr=True, soft_wrap=True, highlight=False, emoji=False)
 
 _TTY = sys.stdout.isatty()
 
@@ -46,7 +61,9 @@ def _encodes(stream: object, text: str) -> bool:
 _GLYPHS = "▸·✓⚠↗→•✗"
 if all(_encodes(s, _GLYPHS) for s in (sys.stdout, sys.stderr)):
     STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = list(_GLYPHS)
+    SPINNER, RULE = "dots", "─"
 else:
+    SPINNER, RULE = "line", "-"  # untitled Rule ignores ascii_only
     STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = [
         ">",
         "-",
@@ -69,102 +86,134 @@ class Wizard:
 
     # screens
     def clear(self) -> None:
-        if _TTY:
-            print("\033[2J\033[3J\033[H", end="")
+        console.clear()  # no-op when stdout is not a terminal
 
     def banner(self) -> None:
+        _require_terminal()
         self.clear()
-        print(f"\n{BOLD}{BLUE}  {self.title}{RESET}")
-        print(f"{DIM}  {self.total} stages{RESET}\n")
-        for line in self.intro:
-            print(f"{DIM}  {line}{RESET}")
-        print(f"{DIM}  Stop any time with Ctrl-C and re-run later.{RESET}")
+        body = [f"{self.total} stages", "", *self.intro]
+        body.append("Stop any time with Ctrl-C and re-run later.")
+        console.print(Text(str(self.title), style="bold blue"))
+        console.print(
+            Panel(Text("\n".join(map(str, body)), style="dim")),
+            soft_wrap=False,  # wrap intro lines inside the box
+        )
         pause("Ready to start?")
 
+    # Headings print as a text line over a plain Rule: a Rule title would be
+    # cut off with "…", which ascii and cp1252 consoles can't encode.
     def stage(self, name: str) -> None:
         self.clear()
         self.index += 1
-        print(
-            f"\n{BOLD}{BLUE}{STAGE} Stage {self.index}/{self.total} {SEP} {name}{RESET}"
-        )
+        heading = f"{STAGE} Stage {self.index} of {self.total} {SEP} {name}"
+        console.print(Text(heading, style="bold blue"))
+        console.print(Rule(characters=RULE, style="blue"))
 
     def finish(self, ok: bool = True) -> None:
         self.clear()
-        mark = (
-            f"{GREEN}  {CHECK} Done"
+        title, style = (
+            (f"{CHECK} Done", "green")
             if ok
-            else f"{YELLOW}  {WARN} Finished with steps left"
+            else (f"{WARN} Finished with steps left", "yellow")
         )
-        print(f"\n{BOLD}{mark}{RESET}")
+        console.print(Text(title, style=f"bold {style}"))
+        console.print(Rule(characters=RULE, style=style))
         for key, path in self.written:
             note(f"wrote {key} {ARROW} {path}")
         if self.todo:
-            print()
             warn("still to do by hand:")
             for item in self.todo:
                 note(f"  - {item}")
-        print()
 
     def write_env(self, path: StrPath, key: str, value: str) -> None:
         write_env(path, key, value)
         self.written.append((key, str(path)))
-        print(f"  {GREEN}{CHECK} wrote{RESET} {key} {ARROW} {path}")
+        console.print(
+            Text.assemble("  ", (f"{CHECK} wrote", "green"), f" {key} {ARROW} {path}")
+        )
 
 
+# Message text goes in as plain Text, never markup, so it prints exactly as
+# given: no escaping, and [tags], :emoji: codes, and backslashes stay literal.
 def say(msg: str) -> None:
-    print(f"  {msg}")
+    console.print(Text.assemble("  ", str(msg)))
 
 
 def step(msg: str) -> None:
-    print(f"  {BLUE}{BULLET}{RESET} {msg}")
+    console.print(Text.assemble("  ", (BULLET, "blue"), " ", str(msg)))
 
 
 def note(msg: str) -> None:
-    print(f"  {DIM}{msg}{RESET}")
+    console.print(Text.assemble("  ", (str(msg), "dim")))
 
 
 def warn(msg: str) -> None:
-    print(f"  {YELLOW}{WARN} {msg}{RESET}")
+    console.print(Text.assemble("  ", (f"{WARN} {msg}", "yellow")))
 
 
 def ok(msg: str) -> None:
-    print(f"  {GREEN}{CHECK}{RESET} {msg}")
+    console.print(Text.assemble("  ", (CHECK, "green"), " ", str(msg)))
 
 
 def die(msg: str, code: int = 1) -> NoReturn:
-    print(f"  {RED}{CROSS} {msg}{RESET}", file=sys.stderr)
+    err_console.print(Text.assemble("  ", (f"{CROSS} {msg}", "red")))
     sys.exit(code)
 
 
 def show_url(url: str) -> None:
     """Print a URL for the human to open. Never launches a browser: these
     wizards often run on a headless machine over ssh."""
-    print(f"  {GREEN}{OPEN} open{RESET} {url}")
+    console.print(Text.assemble("  ", (f"{OPEN} open", "green"), " ", str(url)))
+
+
+def status(msg: str) -> Status:
+    """Spinner while the wizard runs a command:
+
+        with w.status("Uploading"):
+            subprocess.run(...)
+
+    Never prompt inside it: the live display redraws over the prompt
+    (https://github.com/Textualize/rich/discussions/1641)."""
+    return console.status(Text(str(msg)), spinner=SPINNER)
+
+
+def _require_terminal() -> None:
+    if not sys.stdin.isatty():
+        die("This wizard needs an interactive terminal; run it directly, not piped.")
+
+
+_T = TypeVar("_T")
+
+
+def _prompt(fn: Callable[..., _T], *args: object, **kwargs: object) -> _T:
+    """Run a click prompt; Ctrl-C or closed input stops the wizard cleanly."""
+    _require_terminal()
+    try:
+        return fn(*args, **kwargs)
+    except click.Abort:
+        console.print()
+        die("Stopped. Re-run any time.")
 
 
 def pause(msg: str = "Press Enter to continue") -> None:
-    try:
-        input(f"  {DIM}{msg}{RESET} ")
-    except EOFError:
-        die("Stopped: input closed. Re-run any time.")
+    _prompt(click.prompt, f"  {msg}", default="", show_default=False, prompt_suffix=" ")
 
 
 def confirm(question: str) -> bool:
-    try:
-        reply = input(f"  {YELLOW}? {question} [y/N]{RESET} ")
-    except EOFError:
-        return False
-    return reply.strip().lower().startswith("y")
+    return _prompt(click.confirm, f"  {question}", default=False)
 
 
 def ask(prompt: str, current: str | None = None, required: bool = True) -> str:
     """Visible input. Enter keeps `current` when one is given."""
-    hint = f" {DIM}[Enter keeps current]{RESET}" if current else ""
+    hint = " [Enter keeps current]" if current else ""
     while True:
-        try:
-            value = input(f"  {BOLD}{prompt}{RESET}{hint} ").strip()
-        except EOFError:
-            die("Stopped: input closed. Re-run any time.")
+        value: str = _prompt(
+            click.prompt,
+            f"  {prompt}{hint}",
+            default="",
+            show_default=False,
+            prompt_suffix=" ",
+        ).strip()
         if not value and current:
             return current
         if value or not required:
@@ -173,18 +222,31 @@ def ask(prompt: str, current: str | None = None, required: bool = True) -> str:
 
 
 def ask_secret(prompt: str, current: str | None = None) -> str:
-    """Hidden input. Enter keeps `current` when one is given."""
+    """Hidden input. Enter keeps `current` when one is given; it is never shown."""
     hint = " [Enter keeps current]" if current else ""
     while True:
-        try:
-            value = getpass.getpass(f"  {prompt}{hint} ").strip()
-        except EOFError:
-            die("Stopped: input closed. Re-run any time.")
+        value: str = _prompt(
+            click.prompt,
+            f"  {prompt}{hint}",
+            default="",
+            show_default=False,
+            hide_input=True,
+            prompt_suffix=" ",
+        ).strip()
         if not value and current:
             return current
         if value:
             return value
         warn("a value is required")
+
+
+def select(prompt: str, choices: Sequence[str]) -> str:
+    """Arrow-key list; returns the chosen value. Esc or Ctrl-C stops the wizard."""
+    _require_terminal()
+    value: str | None = questionary.select(prompt, choices=choices).ask()
+    if value is None:
+        die("Stopped. Re-run any time.")
+    return value
 
 
 def read_env(path: StrPath, key: str) -> str | None:
