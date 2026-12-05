@@ -16,9 +16,6 @@
     ".claude/agents/general-purpose.md": "claude/agents/general-purpose.md",
     ".claude/agents/gmail.md": "claude/agents/gmail.md",
     ".claude/agents/researcher.md": "claude/agents/researcher.md",
-    ".claude/skills/todo-list/SKILL.md": "claude/skills/todo-list/SKILL.md",
-    ".codex/skills/todo-list/SKILL.md": "claude/skills/todo-list/SKILL.md",
-    ".copilot/skills/todo-list/SKILL.md": "claude/skills/todo-list/SKILL.md",
     ".claude/skills/wizards/SKILL.md": "claude/skills/wizards/SKILL.md",
     ".codex/skills/wizards/SKILL.md": "claude/skills/wizards/SKILL.md",
     ".copilot/skills/wizards/SKILL.md": "claude/skills/wizards/SKILL.md",
@@ -27,7 +24,10 @@
     ".copilot/skills/pr-workflow/SKILL.md": "claude/skills/pr-workflow/SKILL.md",
     ".claude/skills/upgrades/SKILL.md": "claude/skills/upgrades/SKILL.md",
     ".codex/skills/upgrades/SKILL.md": "claude/skills/upgrades/SKILL.md",
-    ".copilot/skills/upgrades/SKILL.md": "claude/skills/upgrades/SKILL.md"
+    ".copilot/skills/upgrades/SKILL.md": "claude/skills/upgrades/SKILL.md",
+    ".claude/skills/test-feedback/SKILL.md": "claude/skills/test-feedback/SKILL.md",
+    ".codex/skills/test-feedback/SKILL.md": "claude/skills/test-feedback/SKILL.md",
+    ".copilot/skills/test-feedback/SKILL.md": "claude/skills/test-feedback/SKILL.md"
   },
   "unix": {
     ".config/copilot-shell-defaults.sh": "copilot/shell-defaults.sh",
@@ -43,7 +43,9 @@
     ".claude/hooks/uv-python.py": "claude/hooks/uv-python.py",
     ".claude/themes/catppuccin-mocha.json": "claude/themes/catppuccin-mocha.json"
   },
-  "windows": {},
+  "windows": {
+    "AppData/Local/Microsoft/Windows Terminal/Fragments/dotfiles/catppuccin-mocha.json": "windows-terminal/catppuccin-mocha.json"
+  },
   "darwin": {
     "Library/Application Support/com.mitchellh.ghostty/config": "ghostty/config"
   }

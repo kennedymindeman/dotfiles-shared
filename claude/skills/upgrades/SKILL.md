@@ -1,6 +1,6 @@
 ---
 name: upgrades
-description: Checks for required intermediate versions before an update. Use before updating or upgrading anything: a package, dependency, database, OS, firmware, or app.
+description: "Checks for required intermediate versions before an update. Use before updating or upgrading anything: a package, dependency, database, OS, firmware, or app."
 ---
 
 # Upgrades

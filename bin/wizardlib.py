@@ -14,28 +14,34 @@ drive them by patching `_require_terminal` and feeding input through
 click.testing.CliRunner().isolation(input=...).
 """
 
+from __future__ import annotations
+
 import os
 import re
 import sys
 import tempfile
+from collections.abc import Callable, Iterable, Sequence
+from typing import NoReturn, TypeVar, Union
 
 import click
 import questionary
 from rich.console import Console
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.status import Status
 from rich.text import Text
 
 # Messages print literally on one physical line so commands and URLs copy
 # whole: no wrapping, no auto-highlighting, no :emoji: codes.
-_PLAIN = {"soft_wrap": True, "highlight": False, "emoji": False}
-console = Console(**_PLAIN)
-err_console = Console(stderr=True, **_PLAIN)
+console = Console(soft_wrap=True, highlight=False, emoji=False)
+err_console = Console(stderr=True, soft_wrap=True, highlight=False, emoji=False)
 
 _TTY = sys.stdout.isatty()
 
+StrPath = Union[str, "os.PathLike[str]"]
 
-def _c(code):
+
+def _c(code: int) -> str:
     return f"\033[{code}m" if _TTY and os.environ.get("TERM") != "dumb" else ""
 
 
@@ -43,7 +49,7 @@ BOLD, DIM, RESET = _c(1), _c(2), _c(0)
 BLUE, GREEN, YELLOW, RED = _c(34), _c(32), _c(33), _c(31)
 
 
-def _encodes(stream, text):
+def _encodes(stream: object, text: str) -> bool:
     try:
         text.encode(getattr(stream, "encoding", None) or "ascii")
     except (LookupError, UnicodeEncodeError):
@@ -54,7 +60,7 @@ def _encodes(stream, text):
 # ASCII stand-ins where the console can't encode the glyphs (cp1252 on Windows).
 _GLYPHS = "▸·✓⚠↗→•✗"
 if all(_encodes(s, _GLYPHS) for s in (sys.stdout, sys.stderr)):
-    STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = _GLYPHS
+    STAGE, SEP, CHECK, WARN, OPEN, ARROW, BULLET, CROSS = list(_GLYPHS)
     SPINNER, RULE = "dots", "─"
 else:
     SPINNER, RULE = "line", "-"  # untitled Rule ignores ascii_only
@@ -71,17 +77,18 @@ else:
 
 
 class Wizard:
-    def __init__(self, title, total, intro=()):
+    def __init__(self, title: str, total: int, intro: Iterable[str] = ()) -> None:
         self.title, self.total, self.intro = title, total, intro
         self.index = 0
-        self.written = []  # (key, path) pairs written this run
-        self.todo = []  # things left for the human
+        # (key, path) pairs written this run
+        self.written: list[tuple[str, str]] = []
+        self.todo: list[str] = []  # things left for the human
 
     # screens
-    def clear(self):
+    def clear(self) -> None:
         console.clear()  # no-op when stdout is not a terminal
 
-    def banner(self):
+    def banner(self) -> None:
         _require_terminal()
         self.clear()
         body = [f"{self.total} stages", "", *self.intro]
@@ -95,14 +102,14 @@ class Wizard:
 
     # Headings print as a text line over a plain Rule: a Rule title would be
     # cut off with "…", which ascii and cp1252 consoles can't encode.
-    def stage(self, name):
+    def stage(self, name: str) -> None:
         self.clear()
         self.index += 1
         heading = f"{STAGE} Stage {self.index} of {self.total} {SEP} {name}"
         console.print(Text(heading, style="bold blue"))
         console.print(Rule(characters=RULE, style="blue"))
 
-    def finish(self, ok=True):
+    def finish(self, ok: bool = True) -> None:
         self.clear()
         title, style = (
             (f"{CHECK} Done", "green")
@@ -118,7 +125,7 @@ class Wizard:
             for item in self.todo:
                 note(f"  - {item}")
 
-    def write_env(self, path, key, value):
+    def write_env(self, path: StrPath, key: str, value: str) -> None:
         write_env(path, key, value)
         self.written.append((key, str(path)))
         console.print(
@@ -128,38 +135,38 @@ class Wizard:
 
 # Message text goes in as plain Text, never markup, so it prints exactly as
 # given: no escaping, and [tags], :emoji: codes, and backslashes stay literal.
-def say(msg):
+def say(msg: str) -> None:
     console.print(Text.assemble("  ", str(msg)))
 
 
-def step(msg):
+def step(msg: str) -> None:
     console.print(Text.assemble("  ", (BULLET, "blue"), " ", str(msg)))
 
 
-def note(msg):
+def note(msg: str) -> None:
     console.print(Text.assemble("  ", (str(msg), "dim")))
 
 
-def warn(msg):
+def warn(msg: str) -> None:
     console.print(Text.assemble("  ", (f"{WARN} {msg}", "yellow")))
 
 
-def ok(msg):
+def ok(msg: str) -> None:
     console.print(Text.assemble("  ", (CHECK, "green"), " ", str(msg)))
 
 
-def die(msg, code=1):
+def die(msg: str, code: int = 1) -> NoReturn:
     err_console.print(Text.assemble("  ", (f"{CROSS} {msg}", "red")))
     sys.exit(code)
 
 
-def show_url(url):
+def show_url(url: str) -> None:
     """Print a URL for the human to open. Never launches a browser: these
     wizards often run on a headless machine over ssh."""
     console.print(Text.assemble("  ", (f"{OPEN} open", "green"), " ", str(url)))
 
 
-def status(msg):
+def status(msg: str) -> Status:
     """Spinner while the wizard runs a command:
 
         with w.status("Uploading"):
@@ -170,12 +177,15 @@ def status(msg):
     return console.status(Text(str(msg)), spinner=SPINNER)
 
 
-def _require_terminal():
+def _require_terminal() -> None:
     if not sys.stdin.isatty():
         die("This wizard needs an interactive terminal; run it directly, not piped.")
 
 
-def _prompt(fn, *args, **kwargs):
+_T = TypeVar("_T")
+
+
+def _prompt(fn: Callable[..., _T], *args: object, **kwargs: object) -> _T:
     """Run a click prompt; Ctrl-C or closed input stops the wizard cleanly."""
     _require_terminal()
     try:
@@ -185,19 +195,19 @@ def _prompt(fn, *args, **kwargs):
         die("Stopped. Re-run any time.")
 
 
-def pause(msg="Press Enter to continue"):
+def pause(msg: str = "Press Enter to continue") -> None:
     _prompt(click.prompt, f"  {msg}", default="", show_default=False, prompt_suffix=" ")
 
 
-def confirm(question):
+def confirm(question: str) -> bool:
     return _prompt(click.confirm, f"  {question}", default=False)
 
 
-def ask(prompt, current=None, required=True):
+def ask(prompt: str, current: str | None = None, required: bool = True) -> str:
     """Visible input. Enter keeps `current` when one is given."""
     hint = " [Enter keeps current]" if current else ""
     while True:
-        value = _prompt(
+        value: str = _prompt(
             click.prompt,
             f"  {prompt}{hint}",
             default="",
@@ -211,11 +221,11 @@ def ask(prompt, current=None, required=True):
         warn("a value is required")
 
 
-def ask_secret(prompt, current=None):
+def ask_secret(prompt: str, current: str | None = None) -> str:
     """Hidden input. Enter keeps `current` when one is given; it is never shown."""
     hint = " [Enter keeps current]" if current else ""
     while True:
-        value = _prompt(
+        value: str = _prompt(
             click.prompt,
             f"  {prompt}{hint}",
             default="",
@@ -230,16 +240,16 @@ def ask_secret(prompt, current=None):
         warn("a value is required")
 
 
-def select(prompt, choices):
+def select(prompt: str, choices: Sequence[str]) -> str:
     """Arrow-key list; returns the chosen value. Esc or Ctrl-C stops the wizard."""
     _require_terminal()
-    value = questionary.select(prompt, choices=choices).ask()
+    value: str | None = questionary.select(prompt, choices=choices).ask()
     if value is None:
         die("Stopped. Re-run any time.")
     return value
 
 
-def read_env(path, key):
+def read_env(path: StrPath, key: str) -> str | None:
     """Current value of KEY in a dotenv file, or None. Undoes write_env's quoting."""
     try:
         with open(path) as f:
@@ -259,7 +269,7 @@ def read_env(path, key):
     return value
 
 
-def write_env(path, key, value):
+def write_env(path: StrPath, key: str, value: str) -> None:
     """Upsert KEY='VALUE' in a dotenv file. Creates it (and its directory) at
     mode 600, rewrites atomically, and keeps the file mode 600. On Windows mode
     bits don't apply; privacy comes from the user profile's ACLs."""
@@ -291,7 +301,7 @@ def write_env(path, key, value):
         raise
 
 
-def write_secret_file(path, data, mode=0o600):
+def write_secret_file(path: StrPath, data: str | bytes, mode: int = 0o600) -> None:
     """Write bytes or text to a file created private from the start. On Windows
     mode bits don't apply; privacy comes from the user profile's ACLs."""
     path = os.path.expanduser(str(path))

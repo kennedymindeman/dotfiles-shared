@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -10,7 +11,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -41,6 +45,7 @@ class LinkTests(unittest.TestCase):
             "copilot/shell-defaults.sh": "# shared launcher\n",
             "powershell/Microsoft.PowerShell_profile.ps1": "# shared shell\n",
             "tmux.conf": "# shared tmux\n",
+            "herdr/config.toml": (ROOT / "herdr/config.toml").read_text(encoding="utf-8"),
         }.items():
             self.write(self.repo / name, content)
         self.write(
@@ -297,10 +302,10 @@ class LinkTests(unittest.TestCase):
 
     def test_home_to_work_removes_owned_private_files_and_rules(self):
         self.apply("home", self.overlay)
-        self.assertIn("Personal automation", (self.home / "AGENTS.md").read_text())
+        self.assertIn("Personal automation", (self.home / ".codex/AGENTS.md").read_text())
         self.apply("work")
         self.assertFalse((self.home / ".config/private.txt").exists())
-        self.assertNotIn("Personal automation", (self.home / "AGENTS.md").read_text())
+        self.assertNotIn("Personal automation", (self.home / ".codex/AGENTS.md").read_text())
         self.assertNotIn("gitconfig.home", (self.home / ".gitconfig").read_text())
         settings = json.loads((self.home / ".copilot/settings.json").read_text())
         self.assertNotIn("research", settings["subagents"]["agents"])
@@ -313,7 +318,6 @@ class LinkTests(unittest.TestCase):
         self.assertIn("Personal automation", claude)
         self.assertIn("Claude mechanics", claude)
         for relative in (
-            "AGENTS.md",
             ".codex/AGENTS.md",
             ".copilot/copilot-instructions.md",
         ):
@@ -325,6 +329,109 @@ class LinkTests(unittest.TestCase):
         claude = (self.home / ".claude/CLAUDE.md").read_text()
         self.assertNotIn("Claude mechanics", claude)
         self.assertIn("Use focused changes", claude)
+
+    def previous_home_agents(self, user_text=""):
+        """Leave ~/AGENTS.md as a link from before #94 left it."""
+        self.apply()
+        block = "<!-- dotfiles:begin -->\nUse focused changes.\n<!-- dotfiles:end -->"
+        state_path = self.home / ".config/dotfiles/state.json"
+        state = json.loads(state_path.read_text())
+        state["files"]["AGENTS.md"] = {
+            "block": link.digest(block.encode()),
+            "markers": ["<!-- dotfiles:begin -->", "<!-- dotfiles:end -->"],
+        }
+        state_path.write_text(json.dumps(state))
+        content = user_text + ("\n" if user_text else "") + block + "\n"
+        self.write(self.home / "AGENTS.md", content)
+        return content
+
+    def backups(self, relative):
+        return [
+            path.read_text()
+            for path in (self.home / ".config/dotfiles/backups").glob(f"*/{relative}")
+        ]
+
+    def test_fresh_link_writes_rules_only_to_harness_files(self):
+        for profile, overlay, rule in (
+            ("work", None, "Follow employer rules"),
+            ("home", self.overlay, "Personal automation"),
+        ):
+            with self.subTest(profile=profile):
+                self.apply(profile, overlay)
+                self.assertFalse((self.home / "AGENTS.md").exists())
+                for relative in (
+                    ".codex/AGENTS.md",
+                    ".claude/CLAUDE.md",
+                    ".copilot/copilot-instructions.md",
+                ):
+                    text = (self.home / relative).read_text()
+                    self.assertIn("Use focused changes", text, relative)
+                    self.assertIn(rule, text, relative)
+
+    def test_previous_home_rules_are_removed_and_backed_up(self):
+        content = self.previous_home_agents()
+        self.apply()
+        self.assertFalse((self.home / "AGENTS.md").exists())
+        self.assertEqual(self.backups("AGENTS.md"), [content])
+        state = json.loads((self.home / ".config/dotfiles/state.json").read_text())
+        self.assertNotIn("AGENTS.md", state["files"])
+        before = self.snapshot()
+        self.apply()
+        self.assertEqual(before, self.snapshot())
+
+    def test_previous_home_rules_leave_user_text(self):
+        content = self.previous_home_agents("# mine\nKeep me.\n")
+        self.apply("home", self.overlay)
+        self.assertEqual((self.home / "AGENTS.md").read_text(), "# mine\nKeep me.\n")
+        self.assertEqual(self.backups("AGENTS.md"), [content])
+        before = self.snapshot()
+        self.apply("home", self.overlay)
+        self.assertEqual(before, self.snapshot())
+
+    def test_user_home_agents_without_block_is_untouched(self):
+        for profile, overlay in (("work", None), ("home", self.overlay)):
+            with self.subTest(profile=profile):
+                self.write(self.home / "AGENTS.md", "Personal standing authorization.\n")
+                self.apply(profile, overlay)
+                self.assertEqual(
+                    (self.home / "AGENTS.md").read_text(),
+                    "Personal standing authorization.\n",
+                )
+                self.assertEqual(self.backups("AGENTS.md"), [])
+
+    def test_dry_run_reports_home_rules_removal_and_changes_nothing(self):
+        self.previous_home_agents()
+        before = self.snapshot()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.plan().apply(True)
+        self.assertIn(f"remove: {self.home / 'AGENTS.md'}", output.getvalue())
+        self.assertEqual(before, self.snapshot())
+
+    @unittest.skipIf(os.name == "nt", "symlink creation requires Windows privileges")
+    def test_legacy_codex_link_to_home_rules_becomes_managed_file(self):
+        legacy = "Rules from the old installer.\n"
+        self.write(
+            self.overlay / "profiles/legacy.json",
+            json.dumps({"AGENTS.md": [link.digest(legacy.encode())]}),
+        )
+        for name, home_rules in (("legacy file", legacy), ("dangling", None)):
+            with self.subTest(name):
+                for path in (self.home / "AGENTS.md", self.home / ".codex/AGENTS.md"):
+                    path.unlink(missing_ok=True)
+                if home_rules:
+                    self.write(self.home / "AGENTS.md", home_rules)
+                (self.home / ".codex").mkdir(exist_ok=True)
+                (self.home / ".codex/AGENTS.md").symlink_to(self.home / "AGENTS.md")
+                self.apply("home", self.overlay)
+                codex = self.home / ".codex/AGENTS.md"
+                self.assertFalse(codex.is_symlink())
+                self.assertIn("Personal automation", codex.read_text())
+                self.assertFalse((self.home / "AGENTS.md").exists())
+                before = self.snapshot()
+                self.apply("home", self.overlay)
+                self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.backups("AGENTS.md"), [legacy])
 
     def test_rules_render_as_utf8_whatever_the_locale_encoding(self):
         text = "Dash \u2014 ellipsis\u2026 \u2018quoted\u2019"
@@ -339,7 +446,6 @@ class LinkTests(unittest.TestCase):
             self.apply("home", self.overlay)
         expected = text.encode("utf-8")
         for relative, sources in {
-            "AGENTS.md": ("Core", "Home"),
             ".codex/AGENTS.md": ("Core", "Home"),
             ".claude/CLAUDE.md": ("Core", "Home", "Claude"),
             ".copilot/copilot-instructions.md": ("Copilot", "Core", "Home"),
@@ -361,7 +467,7 @@ class LinkTests(unittest.TestCase):
 
     def test_modified_managed_block_blocks_transition(self):
         self.apply("home", self.overlay)
-        target = self.home / "AGENTS.md"
+        target = self.home / ".codex/AGENTS.md"
         target.write_text(
             target.read_text().replace("Personal automation", "User customization")
         )
@@ -371,13 +477,13 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
 
     def test_unmanaged_agents_need_review_for_work(self):
-        self.write(self.home / "AGENTS.md", "Unreviewed global automation")
+        self.write(self.home / ".codex/AGENTS.md", "Unreviewed global automation")
         with self.assertRaisesRegex(ValueError, "existing global agent instructions"):
             self.apply("work")
         self.assertEqual(len(self.snapshot()), 1)
 
     def test_unowned_rules_outside_home_block_block_work(self):
-        self.write(self.home / "AGENTS.md", "Personal standing authorization.\n")
+        self.write(self.home / ".codex/AGENTS.md", "Personal standing authorization.\n")
         self.apply("home", self.overlay)
         before = self.snapshot()
         with self.assertRaisesRegex(ValueError, "existing global agent instructions"):
@@ -387,19 +493,19 @@ class LinkTests(unittest.TestCase):
     def test_rules_repeated_outside_block_warn_and_are_kept(self):
         self.write(self.repo / "agents/core.md", "# focus\nUse focused changes.\n")
         stale = "# focus\nOld wording.\n\n# extra\nKeep me.\n"
-        self.write(self.home / "AGENTS.md", stale)
+        self.write(self.home / ".codex/AGENTS.md", stale)
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             self.apply("home", self.overlay)
         self.assertIn("warning", output.getvalue())
-        self.assertIn(str(self.home / "AGENTS.md"), output.getvalue())
+        self.assertIn(str(self.home / ".codex/AGENTS.md"), output.getvalue())
         self.assertIn("# focus", output.getvalue())
         self.assertNotIn("# extra", output.getvalue())
-        self.assertTrue((self.home / "AGENTS.md").read_text().startswith(stale))
+        self.assertTrue((self.home / ".codex/AGENTS.md").read_text().startswith(stale))
 
     def test_camel_case_copy_of_sentence_case_rule_warns(self):
         self.write(self.repo / "agents/core.md", "# PR authoring\nWrite titles.\n")
-        self.write(self.home / "AGENTS.md", "# prAuthoring\nOld wording.\n")
+        self.write(self.home / ".codex/AGENTS.md", "# prAuthoring\nOld wording.\n")
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             self.apply("home", self.overlay)
@@ -408,7 +514,7 @@ class LinkTests(unittest.TestCase):
 
     def test_distinct_rules_outside_block_do_not_warn(self):
         self.write(self.repo / "agents/core.md", "# focus\nUse focused changes.\n")
-        self.write(self.home / "AGENTS.md", "# extra\nKeep me.\n")
+        self.write(self.home / ".codex/AGENTS.md", "# extra\nKeep me.\n")
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             self.apply("home", self.overlay)
@@ -417,7 +523,7 @@ class LinkTests(unittest.TestCase):
     def test_fenced_comments_are_not_headings(self):
         fence = "```sh\n# install\nmake\n```\n"
         self.write(self.repo / "agents/core.md", "# focus\n" + fence)
-        self.write(self.home / "AGENTS.md", "~~~\n# focus\n~~~\n" + fence)
+        self.write(self.home / ".codex/AGENTS.md", "~~~\n# focus\n~~~\n" + fence)
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             self.apply("home", self.overlay)
@@ -496,9 +602,9 @@ class LinkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"profiles[/\\]home\.json"):
             self.apply("home", first)
         self.apply("work", first)
-        self.assertIn("Follow employer rules", (self.home / "AGENTS.md").read_text())
-        self.assertIn("work-overlay instructions", (self.home / "AGENTS.md").read_text())
-        self.assertNotIn("UNSELECTED HOME", (self.home / "AGENTS.md").read_text())
+        self.assertIn("Follow employer rules", (self.home / ".codex/AGENTS.md").read_text())
+        self.assertIn("work-overlay instructions", (self.home / ".codex/AGENTS.md").read_text())
+        self.assertNotIn("UNSELECTED HOME", (self.home / ".codex/AGENTS.md").read_text())
         self.assertIn("gitconfig.work", (self.home / ".gitconfig").read_text())
         self.assertNotIn("gitconfig.home", (self.home / ".gitconfig").read_text())
         self.assertEqual((self.home / ".config/work.txt").read_text(), "work-overlay configuration\n")
@@ -506,8 +612,8 @@ class LinkTests(unittest.TestCase):
         self.apply("work", first)
         self.assertEqual(before, self.snapshot())
         self.apply("work", second)
-        self.assertNotIn("work-overlay instructions", (self.home / "AGENTS.md").read_text())
-        self.assertIn("replacement instructions", (self.home / "AGENTS.md").read_text())
+        self.assertNotIn("work-overlay instructions", (self.home / ".codex/AGENTS.md").read_text())
+        self.assertIn("replacement instructions", (self.home / ".codex/AGENTS.md").read_text())
         self.assertEqual((self.home / ".config/work.txt").read_text(), "replacement configuration\n")
         self.apply("work")
         self.assertFalse((self.home / ".config/work.txt").exists())
@@ -538,15 +644,15 @@ class LinkTests(unittest.TestCase):
         self.assertEqual((self.home / ".dotfiles-env").read_text(), "work\n")
         self.apply("home", self.overlay)
         self.assertFalse((self.home / ".config/work.txt").exists())
-        self.assertNotIn("work-overlay instructions", (self.home / "AGENTS.md").read_text())
-        self.assertIn("Personal automation", (self.home / "AGENTS.md").read_text())
+        self.assertNotIn("work-overlay instructions", (self.home / ".codex/AGENTS.md").read_text())
+        self.assertIn("Personal automation", (self.home / ".codex/AGENTS.md").read_text())
 
     def test_overlay_can_omit_all_optional_files(self):
         overlay = self.base / "empty-work"
         self.write(overlay / "profiles/work.json", "{}")
         self.apply("work", overlay)
         self.assertNotIn("gitconfig.work", (self.home / ".gitconfig").read_text())
-        self.assertIn("Follow employer rules", (self.home / "AGENTS.md").read_text())
+        self.assertIn("Follow employer rules", (self.home / ".codex/AGENTS.md").read_text())
 
     def test_overlay_sensitive_paths_reach_copilot_settings(self):
         self.write(
@@ -642,6 +748,182 @@ class LinkTests(unittest.TestCase):
         result = subprocess.run(command, env=environment, capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout.strip(), "work||")
 
+    def herdr_plan(self, platform, overlay=None, profile="home"):
+        """Plan a link for platform and return its herdr target and parsed config."""
+        # Copilot settings validate home paths for the target OS, which this
+        # host's temporary paths fail on the other OS; stub them for the plan.
+        settings = self.repo / "bin/apply-copilot-settings.py"
+        real = settings.read_text()
+        self.write(settings, (
+            "def build_settings(*args, **kwargs):\n    return {'footer': {}}\n"
+            "def load_sensitive(path):\n    return {'paths': []}\n"
+        ))
+        try:
+            installer = link.plan(
+                self.repo, self.home, profile, platform, overlay,
+                str(self.home / "Documents/PowerShell/profile.ps1"),
+            )
+        finally:
+            self.write(settings, real)
+        [(relative, data)] = [
+            (r, v) for r, action, v in installer.changes if r.endswith("herdr/config.toml")
+        ]
+        self.assertEqual(installer.records[relative], {"sha256": link.digest(data)})
+        return relative, tomllib.loads(data.decode())
+
+    def test_fresh_herdr_config_is_themed_on_windows_and_linux(self):
+        for platform, expected in (
+            ("windows", "AppData/Roaming/herdr/config.toml"),
+            ("linux", ".config/herdr/config.toml"),
+        ):
+            relative, config = self.herdr_plan(platform)
+            self.assertEqual(relative, expected)
+            self.assertEqual(config["theme"]["name"], "catppuccin")
+            self.assertEqual(config["theme"]["custom"]["mauve"], "#cba6f7")
+            self.assertEqual(config["keys"]["last_pane"], "prefix+shift+o")
+            self.assertFalse(config["onboarding"])
+        self.apply("home")
+        native = self.home / (
+            "AppData/Roaming" if os.name == "nt" else ".config"
+        ) / "herdr/config.toml"
+        self.assertFalse(native.is_symlink())
+        self.assertEqual(native.read_bytes(), self.native_herdr_config())
+
+    def test_herdr_overlay_adds_shell_and_keys(self):
+        self.write(self.overlay / "herdr.home.toml", (
+            '[terminal]\ndefault_shell = "example-shell"\n\n'
+            '[keys]\nnext_agent = "prefix+n"\n\n'
+            '[[keys.command]]\nkey = "prefix+alt+g"\ntype = "popup"\n'
+            'command = "example \\"tool\\""\n'
+        ))
+        for platform in ("windows", "linux"):
+            _, config = self.herdr_plan(platform, self.overlay)
+            self.assertEqual(config["terminal"]["default_shell"], "example-shell")
+            self.assertEqual(config["keys"]["next_agent"], "prefix+n")
+            self.assertEqual(config["keys"]["last_pane"], "prefix+shift+o")
+            commands = {c["key"]: c["command"] for c in config["keys"]["command"]}
+            self.assertEqual(commands["prefix+alt+g"], 'example "tool"')
+            self.assertIn("next-waiting.py", commands["prefix+a"])
+            shared = tomllib.loads((self.repo / "herdr/config.toml").read_text())
+            self.assertEqual(config["ui"], shared["ui"])
+            self.assertEqual(config["theme"], shared["theme"])
+        # The overlay's file is still the installer's to replace and remove.
+        self.apply("home", self.overlay)
+        before = self.snapshot()
+        self.apply("home", self.overlay)
+        self.assertEqual(before, self.snapshot())
+        self.apply("home")
+        native = self.home / (
+            "AppData/Roaming" if os.name == "nt" else ".config"
+        ) / "herdr/config.toml"
+        self.assertEqual(native.read_bytes(), self.native_herdr_config())
+
+    def test_herdr_overlay_key_command_replaces_shared_binding_on_same_key(self):
+        self.write(self.overlay / "herdr.home.toml", (
+            '[[keys.command]]\nkey = "prefix+a"\ntype = "shell"\ncommand = "example"\n'
+        ))
+        _, config = self.herdr_plan("linux", self.overlay)
+        commands = [(c["key"], c["command"]) for c in config["keys"]["command"]]
+        self.assertEqual([k for k, _ in commands].count("prefix+a"), 1)
+        self.assertIn(("prefix+a", "example"), commands)
+        self.assertIn("prefix+/", [k for k, _ in commands])
+
+    def test_herdr_key_commands_run_shared_scripts_with_linking_python(self):
+        windows = lambda s: f'"{s}"'
+        for platform, quote, wrap in (
+            # cmd.exe /c strips the outer pair, leaving the two quoted paths.
+            ("windows", windows, windows),
+            ("linux", shlex.quote, lambda s: s),
+        ):
+            for overlay in (None, self.overlay):
+                _, config = self.herdr_plan(platform, overlay)
+                commands = {c["key"]: c for c in config["keys"]["command"]}
+                for key, kind, script in (
+                    ("prefix+a", "shell", "next-waiting.py"),
+                    ("prefix+/", "popup", "find-session.py"),
+                ):
+                    self.assertEqual(commands[key]["type"], kind)
+                    self.assertEqual(
+                        commands[key]["command"],
+                        wrap(f"{quote(sys.executable)} {quote(f'{self.repo}/herdr/{script}')}"),
+                    )
+                # Exercise the merged path too, which rewrites the TOML.
+                self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "terminal"\n')
+        for script in ("next-waiting.py", "find-session.py"):
+            self.assertTrue((ROOT / "herdr" / script).is_file())
+
+    @unittest.skipUnless(os.name == "nt", "herdr runs key commands through cmd.exe on Windows")
+    def test_herdr_key_command_runs_under_cmd_from_path_with_space(self):
+        repo = self.base / "with space"
+        shutil.copytree(self.repo, repo)
+        self.write(repo / "herdr/next-waiting.py", "print('ran next-waiting')\n")
+        config = tomllib.loads(link.herdr_config(repo, None, "home", "windows").decode())
+        command = config["keys"]["command"][0]["command"]
+        # A string is passed to CreateProcess verbatim, as herdr does.
+        result = subprocess.run(
+            f"cmd.exe /d /c {command}", capture_output=True, text=True, check=False
+        )
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "ran next-waiting"), result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Windows paths can't contain these characters")
+    def test_herdr_key_commands_quote_unusual_checkout_paths(self):
+        repo = self.base / "o'brien $(touch x) \"q\" `y`"
+        shutil.copytree(self.repo, repo)
+        config = tomllib.loads(link.herdr_config(repo, None, "home", "linux").decode())
+        words = shlex.split(config["keys"]["command"][0]["command"])
+        self.assertEqual(words, [sys.executable, f"{repo}/herdr/next-waiting.py"])
+
+    def native_herdr_config(self):
+        platform = "windows" if os.name == "nt" else sys.platform
+        return link.herdr_config(self.repo, None, "home", platform)
+
+    def test_herdr_os_overlay_applies_after_profile_overlay(self):
+        self.write(self.overlay / "herdr.home.toml", '[ui.toast]\ndelivery = "system"\n')
+        self.write(self.overlay / "herdr.home.darwin.toml", (
+            '[ui.toast]\ndelivery = "terminal"\n\n[ui.sound]\nenabled = true\n'
+        ))
+        _, config = self.herdr_plan("darwin", self.overlay)
+        self.assertEqual(config["ui"]["toast"]["delivery"], "terminal")
+        self.assertIs(config["ui"]["sound"]["enabled"], True)
+        _, config = self.herdr_plan("windows", self.overlay)
+        self.assertEqual(config["ui"]["toast"]["delivery"], "system")
+
+    def test_herdr_overlay_syntax_error_names_the_file(self):
+        self.write(self.overlay / "herdr.home.toml", "[ui\n")
+        with self.assertRaisesRegex(ValueError, "herdr\\.home\\.toml"):
+            self.herdr_plan("linux", self.overlay)
+
+    def test_herdr_overlay_delete_character_stays_valid_toml(self):
+        self.write(self.overlay / "herdr.home.toml", '[terminal]\ndefault_shell = "a\\u007fb"\n')
+        _, config = self.herdr_plan("linux", self.overlay)
+        self.assertEqual(config["terminal"]["default_shell"], "a\x7fb")
+
+    def test_herdr_self_edit_skips_only_herdr(self):
+        self.apply("home")
+        native = self.home / (
+            "AppData/Roaming" if os.name == "nt" else ".config"
+        ) / "herdr/config.toml"
+        # herdr rewrites its config from its Settings screen.
+        self.write(native, "onboarding = false\n")
+        self.write(self.overlay / "profiles/home.json", json.dumps(
+            {"files": {".config/private.txt": "private.txt", ".config/new.txt": "private.txt"}}
+        ))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.apply("home", self.overlay)
+        self.assertIn(f"warning: keeping {native}", stderr.getvalue())
+        self.assertEqual(native.read_text(encoding="utf-8"), "onboarding = false\n")
+        self.assertTrue((self.home / ".config/new.txt").is_file())
+        # Still unowned on the next link, and other files keep blocking.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.apply("home", self.overlay)
+        self.assertEqual(native.read_text(encoding="utf-8"), "onboarding = false\n")
+        # Replace rather than write through: on Unix this target is a symlink into the repo.
+        (self.home / ".config/shared.txt").unlink()
+        self.write(self.home / ".config/shared.txt", "locally customized")
+        with self.assertRaisesRegex(ValueError, "unowned"):
+            self.apply("home", self.overlay)
+
     def test_readonly_blocks_before_writes(self):
         target = self.home / ".gitconfig"
         self.write(target, "# read only\n")
@@ -697,6 +979,301 @@ class LinkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing WezTerm"):
             self.apply()
         self.assertEqual(len(self.snapshot()), 1)
+
+    def checkout(self):
+        """Make the fixture repo runnable the way users run it."""
+        for name in (
+            "link.py", "link.sh", "link.ps1", "dotfiles_profile.py",
+            "powershell/find-python.ps1", "claude/hooks/git-freshness.sh",
+        ):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, self.repo / name)
+
+    def env(self):
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("GIT_", "DOTFILES_", "COPILOT_", "WEZTERM_", "XDG_"))
+        }
+        env.update(
+            HOME=str(self.home), USERPROFILE=str(self.home), GIT_CONFIG_NOSYSTEM="1",
+            GIT_AUTHOR_NAME="Example", GIT_AUTHOR_EMAIL="dev@example.test",
+            GIT_COMMITTER_NAME="Example", GIT_COMMITTER_EMAIL="dev@example.test",
+        )
+        return env
+
+    def link(self, *args):
+        """Run the command line as `link.py` in the fixture repo would."""
+        if os.name == "nt":
+            args += ("--powershell-profile", str(self.home / "Documents/PowerShell/profile.ps1"))
+        stderr, code = io.StringIO(), 0
+        with (
+            patch.dict(os.environ, self.env(), clear=True),
+            patch.object(link, "__file__", str(self.repo / "link.py")),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                link.main(list(args))
+            except SystemExit as error:
+                code = error.code
+        return SimpleNamespace(returncode=code, stderr=stderr.getvalue())
+
+    def git(self, *args, cwd=None):
+        result = subprocess.run(
+            ["git", *args], cwd=cwd or self.repo, env=self.env(),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def test_rerun_without_arguments_keeps_profile_without_overlay(self):
+        self.checkout()
+        self.assertEqual(self.link("--profile", "work").returncode, 0)
+        self.write(self.repo / "agents/core.md", "Use small changes.\n")
+        result = self.link()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rules = (self.home / ".codex/AGENTS.md").read_text()
+        self.assertIn("Use small changes.", rules)
+        self.assertIn("Follow employer rules", rules)
+        state = json.loads((self.home / ".config/dotfiles/state.json").read_text())
+        self.assertEqual(state["profile"], "work")
+        self.assertNotIn("overlay", state)
+
+    def test_rerun_without_arguments_keeps_recorded_overlay(self):
+        self.checkout()
+        first = self.link("--profile", "home", "--overlay", str(self.overlay))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.write(self.repo / "agents/core.md", "Use small changes.\n")
+        result = self.link()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rules = (self.home / ".codex/AGENTS.md").read_text()
+        self.assertIn("Use small changes.", rules)
+        self.assertIn("Personal automation", rules)
+        self.assertEqual((self.home / ".config/private.txt").read_text(), "private overlay\n")
+
+    def test_rerun_refuses_when_recorded_overlay_is_gone(self):
+        self.checkout()
+        self.link("--profile", "home", "--overlay", str(self.overlay))
+        self.overlay.rename(self.base / "moved")
+        before = self.snapshot()
+        result = self.link()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("recorded overlay no longer exists", result.stderr)
+        self.assertEqual(before, self.snapshot())
+
+    def test_rerun_without_state_fails_as_before(self):
+        self.checkout()
+        result = self.link()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("select --profile", result.stderr)
+        self.assertEqual(self.snapshot(), {})
+
+    def test_hook_installed_in_checkout_and_overlay_and_removed_with_overlay(self):
+        self.checkout()
+        for checkout in (self.repo, self.overlay):
+            self.git("init", "-q", cwd=checkout)
+        result = self.link("--profile", "home", "--overlay", str(self.overlay))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hooks = [path / ".git/hooks/post-merge" for path in (self.repo, self.overlay)]
+        for hook in hooks:
+            self.assertIn("link.", hook.read_text())
+        self.assertEqual(self.link("--profile", "work").returncode, 0)
+        self.assertTrue(hooks[0].exists())
+        self.assertFalse(hooks[1].exists())
+
+    def test_hook_never_replaces_a_hook_it_did_not_write(self):
+        self.checkout()
+        self.git("init", "-q")
+        hook = self.repo / ".git/hooks/post-merge"
+        self.write(hook, "#!/bin/sh\necho mine\n")
+        result = self.link("--profile", "work")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("did not write", result.stderr)
+        self.assertEqual(hook.read_text(), "#!/bin/sh\necho mine\n")
+        # A later relink still leaves it alone instead of adopting or removing it.
+        self.assertEqual(self.link().returncode, 0)
+        self.assertEqual(hook.read_text(), "#!/bin/sh\necho mine\n")
+
+    def test_hook_edited_since_the_link_is_kept(self):
+        self.checkout()
+        self.git("init", "-q")
+        self.assertEqual(self.link("--profile", "work").returncode, 0)
+        hook = self.repo / ".git/hooks/post-merge"
+        edited = hook.read_text() + "echo my own step\n"
+        hook.write_text(edited)
+        result = self.link()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("changed since", result.stderr)
+        self.assertEqual(hook.read_text(), edited)
+
+    def test_hook_is_not_written_through_a_symlink(self):
+        self.checkout()
+        self.git("init", "-q")
+        hook = self.repo / ".git/hooks/post-merge"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        target = self.repo / "missing-hook-target"
+        hook.symlink_to(target)
+        result = self.link("--profile", "work")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(target.exists())
+        self.assertTrue(hook.is_symlink())
+
+    def test_hook_stays_out_of_a_shared_hooks_folder(self):
+        self.checkout()
+        self.git("init", "-q")
+        shared_hooks = self.base / "shared-hooks"
+        shared_hooks.mkdir()
+        self.git("config", "core.hooksPath", str(shared_hooks))
+        result = self.link("--profile", "work")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("core.hooksPath is set", result.stderr)
+        self.assertEqual(list(shared_hooks.iterdir()), [])
+        self.assertFalse((self.repo / ".git/hooks/post-merge").exists())
+
+    def linked_clone(self, *args):
+        """Link from a clone of the fixture repo; return the upstream repo."""
+        self.checkout()
+        upstream = self.repo
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+        self.repo = self.base / "clone"
+        self.git("clone", "-q", str(upstream), str(self.repo), cwd=self.base)
+        result = self.link(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.write(upstream / "agents/core.md", "Use small changes.\n")
+        self.git("commit", "-qam", "change rules", cwd=upstream)
+        return upstream
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "pwsh takes $PROFILE from the real Documents folder, outside a temp home",
+    )
+    def test_pull_relinks_changed_rules(self):
+        self.linked_clone("--profile", "work")
+        self.assertNotIn("Use small changes.", (self.home / ".claude/CLAUDE.md").read_text())
+        self.git("pull", "-q")
+        self.assertIn("Use small changes.", (self.home / ".claude/CLAUDE.md").read_text())
+
+    def overlay_with_submodule(self):
+        """Link from a clone of an overlay that holds the repo as a submodule.
+
+        Returns the upstream repo and overlay, and a git runner that may use
+        local-path submodule remotes.
+        """
+        self.checkout()
+        upstream, overlay = self.repo, self.overlay
+        local = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "protocol.file.allow",
+            "GIT_CONFIG_VALUE_0": "always",
+        }
+
+        def git(*args, cwd):
+            result = subprocess.run(
+                ["git", *args], cwd=cwd, env=self.env() | local,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result
+
+        git("init", "-q", cwd=upstream)
+        git("add", ".", cwd=upstream)
+        git("commit", "-qm", "fixture", cwd=upstream)
+        git("init", "-q", cwd=overlay)
+        git("submodule", "add", "-q", str(upstream), "shared", cwd=overlay)
+        git("add", ".", cwd=overlay)
+        git("commit", "-qm", "overlay", cwd=overlay)
+        # The name checks that the hook quotes its paths.
+        self.overlay = self.base / "overlay $(clone)"
+        git("clone", "-q", "--recurse-submodules", str(overlay), str(self.overlay), cwd=self.base)
+        self.repo = self.overlay / "shared"
+        result = self.link("--profile", "home", "--overlay", str(self.overlay))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.write(upstream / "agents/core.md", "Use small changes.\n")
+        git("commit", "-qam", "change rules", cwd=upstream)
+        git("pull", "-q", cwd=overlay / "shared")
+        git("commit", "-qam", "bump", cwd=overlay)
+        return git
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "pwsh takes $PROFILE from the real Documents folder, outside a temp home",
+    )
+    def test_overlay_pull_relinks_with_the_updated_submodule(self):
+        git = self.overlay_with_submodule()
+        git("pull", "-q", cwd=self.overlay)
+        self.assertIn("Use small changes.", (self.home / ".claude/CLAUDE.md").read_text())
+
+    @unittest.skipIf(
+        os.name == "nt",
+        "pwsh takes $PROFILE from the real Documents folder, outside a temp home",
+    )
+    def test_overlay_pull_relinks_with_submodule_recursion_on(self):
+        git = self.overlay_with_submodule()
+        git("config", "submodule.recurse", "true", cwd=self.overlay)
+        git("pull", "-q", cwd=self.overlay)
+        self.assertIn("Use small changes.", (self.home / ".claude/CLAUDE.md").read_text())
+
+    def test_overlay_pull_keeps_uncommitted_work_and_still_relinks(self):
+        git = self.overlay_with_submodule()
+        # The same file changed upstream, so the submodule update refuses.
+        self.write(self.repo / "agents/core.md", "Local edit.\n")
+        result = git("pull", "-q", cwd=self.overlay)
+        self.assertIn("could not update shared", result.stderr)
+        self.assertEqual((self.repo / "agents/core.md").read_text(), "Local edit.\n")
+        if os.name != "nt":
+            self.assertIn("Local edit.", (self.home / ".claude/CLAUDE.md").read_text())
+
+    def test_hook_gains_the_submodule_step_on_the_next_link(self):
+        git = self.overlay_with_submodule()
+        hook = self.overlay / ".git/hooks/post-merge"
+        git("rm", "-q", "--cached", "shared", cwd=self.overlay)
+        self.assertEqual(self.link().returncode, 0)
+        self.assertNotIn("submodule update", hook.read_text())
+        git("reset", "-q", cwd=self.overlay)
+        self.assertEqual(self.link().returncode, 0)
+        self.assertIn("submodule update", hook.read_text())
+
+    def test_overlay_pull_leaves_a_submodule_on_a_branch_alone(self):
+        git = self.overlay_with_submodule()
+        git("checkout", "-qb", "work-in-progress", cwd=self.repo)
+        before = git("rev-parse", "HEAD", cwd=self.repo).stdout
+        git("pull", "-q", cwd=self.overlay)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo).stdout, before)
+        self.assertEqual(
+            git("symbolic-ref", "--short", "HEAD", cwd=self.repo).stdout.strip(), "work-in-progress"
+        )
+
+    def test_failed_relink_never_fails_the_pull(self):
+        self.linked_clone("--profile", "home", "--overlay", str(self.overlay))
+        self.overlay.rename(self.base / "moved")
+        result = self.git("pull", "-q")
+        self.assertIn("recorded overlay no longer exists", result.stderr)
+        self.assertIn("relink failed", result.stderr)
+        self.assertIn("Use small changes.", (self.repo / "agents/core.md").read_text())
+
+    @unittest.skipIf(os.name == "nt", "the Claude hooks are installed on Unix only")
+    def test_session_start_reports_stale_claude_rules(self):
+        self.checkout()
+        self.write(
+            self.repo / "profiles/shared.json",
+            json.dumps({"unix": {".claude/hooks/git-freshness.sh": "claude/hooks/git-freshness.sh"}}),
+        )
+        self.assertEqual(self.link("--profile", "work").returncode, 0)
+        env = self.env() | {"GIT_CEILING_DIRECTORIES": str(self.base)}
+
+        def session_start():
+            return subprocess.run(
+                ["sh", str(self.home / ".claude/hooks/git-freshness.sh")],
+                cwd=self.home, env=env, capture_output=True, text=True, check=False,
+            ).stdout
+
+        self.assertNotIn("stale", session_start())
+        self.write(self.repo / "agents/core.md", "Use small changes.\n")
+        self.assertEqual(
+            session_start().count("Claude rules are stale"), 1
+        )
 
 
 class PolicyTests(unittest.TestCase):

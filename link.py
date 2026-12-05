@@ -10,11 +10,14 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from dotfiles_profile import resolve_profile
+
+HOOK_MARK = "dotfiles:relink-hook"
 
 
 def digest(data):
@@ -150,7 +153,9 @@ class Installer:
             path.resolve() == (root / source).resolve() for root in roots
         )
 
-    def file(self, relative, source, root=None):
+    def file(self, relative, source, root=None, data=None, skip_unowned=False):
+        """Install source; with data, write those bytes as an owned copy instead.
+        With skip_unowned, warn and keep an unowned or changed file instead of stopping."""
         path = self.target(relative)
         for name in (
             ".dotfiles-env", ".config/dotfiles/state.json", ".copilot/settings.json",
@@ -162,19 +167,18 @@ class Installer:
         source_path = (root or self.repo) / source
         if not source_path.exists():
             raise ValueError(f"missing configured source: {source_path}")
-        use_link = self.platform != "windows"
-        record = (
-            {"link": str(source_path)}
-            if use_link
-            else {"sha256": digest(source_path.read_bytes())}
-        )
+        generated = data is not None
+        use_link = self.platform != "windows" and not generated
+        if not generated and not use_link:
+            data = source_path.read_bytes()
+        record = {"link": str(source_path)} if use_link else {"sha256": digest(data)}
         exists = path.exists() or path.is_symlink()
         identical = (
             path.is_symlink() and os.readlink(path) == str(source_path)
             if use_link
             else path.is_file()
             and not path.is_symlink()
-            and path.read_bytes() == source_path.read_bytes()
+            and path.read_bytes() == data
         )
         if (
             exists
@@ -182,12 +186,26 @@ class Installer:
             and not self.owned(relative, path)
             and not self.legacy_link(path, source)
         ):
+            if skip_unowned:
+                # Keep the old record so a profile switch doesn't flag the file.
+                if relative in self.old["files"]:
+                    self.records[relative] = self.old["files"][relative]
+                print(
+                    f"warning: keeping {path}, which dotfiles did not write or which "
+                    "changed since; move it aside after review and rerun to replace it",
+                    file=sys.stderr,
+                )
+                return
             raise ValueError(
                 f"preserving unowned configuration: {path}; move it aside after review and rerun"
             )
         self.records[relative] = record
         if not identical:
-            self.changes.append((relative, "link" if use_link else "copy", source_path))
+            self.changes.append(
+                (relative, "bytes", data)
+                if generated
+                else (relative, "link" if use_link else "copy", source_path)
+            )
 
     def block(self, relative, content, markdown=False, legacy_source=None, lua=False):
         path = self.target(relative)
@@ -203,7 +221,12 @@ class Installer:
                 self.overlay
                 and relative == ".codex/AGENTS.md"
                 and path.resolve() == (self.home / "AGENTS.md").resolve()
-                and digest(path.read_bytes()) in self.legacy.get("AGENTS.md", [])
+                # A dangling link held nothing; an earlier run may have removed
+                # ~/AGENTS.md before replacing this link.
+                and (
+                    not path.exists()
+                    or digest(path.read_bytes()) in self.legacy.get("AGENTS.md", [])
+                )
             )
             if not old_agents_link and (
                 not legacy_source or not self.legacy_link(path, legacy_source)
@@ -330,6 +353,30 @@ class Installer:
                     f"profile switch needs review of modified file: {path}"
                 )
 
+    def retire_home_agents(self):
+        # Copilot and Codex also read AGENTS.md from the working directory, so a
+        # ~/AGENTS.md doubled the rules in sessions started in the home directory.
+        # Take back what earlier links wrote there; leave user text alone.
+        self.old["files"].pop("AGENTS.md", None)
+        path = self.target("AGENTS.md")
+        if not path.is_file() or path.is_symlink():
+            return
+        text = path.read_text(encoding="utf-8-sig")
+        pattern = re.compile(
+            r"<!-- dotfiles:begin -->\n.*?\n<!-- dotfiles:end -->\n?", re.DOTALL
+        )
+        # The old installer's exact output counts as managed, as in block().
+        if digest(text.encode()) in self.legacy.get("AGENTS.md", []):
+            text = ""
+        elif not pattern.search(text):
+            return
+        rest = pattern.sub("", text).rstrip("\n")
+        self.changes.append(
+            ("AGENTS.md", "bytes", (rest + "\n").encode())
+            if rest.strip()
+            else ("AGENTS.md", "remove", None)
+        )
+
     def apply(self, dry_run):
         self.retire()
         # Validate every planned write before changing any configuration.
@@ -352,6 +399,21 @@ class Installer:
                 raise ValueError(f"configuration directory is not writable: {parent}")
         for relative, action, _ in self.changes:
             print(f"{action}: {self.target(relative)}")
+        hooks = [
+            Path(name) for name, text in self.hooks.items()
+            if not Path(name).is_file() or Path(name).read_bytes() != text.encode()
+        ]
+        # A recorded hook the user has since changed is no longer ours to remove.
+        stale = [
+            Path(name) for name, sha in self.old.get("hooks", {}).items()
+            if name not in self.hooks
+            and Path(name).is_file()
+            and digest(Path(name).read_bytes()) == sha
+        ]
+        for path in hooks:
+            print(f"hook: {path}")
+        for path in stale:
+            print(f"remove: {path}")
         if dry_run:
             return
         backup = None
@@ -382,11 +444,17 @@ class Installer:
                 atomic_write(path, value.read_bytes())
             elif action == "bytes":
                 atomic_write(path, value)
+        for path in hooks:
+            atomic_write(path, self.hooks[str(path)].encode())
+            path.chmod(0o755)
+        for path in stale:
+            path.unlink()
         state = {
             "profile": self.profile,
             "files": self.records,
             "copilot_home": str(self.copilot_home),
             "copilot_subagents": self.subagents,
+            "hooks": {name: digest(text.encode()) for name, text in self.hooks.items()},
         }
         if self.overlay:
             state["overlay"] = str(self.overlay)
@@ -414,6 +482,98 @@ def overlay_rules(overlay, name):
     """Return an optional overlay rules file, prefixed with a blank line."""
     path = overlay / "agents" / name if overlay else None
     return "\n" + path.read_text(encoding="utf-8") if path and path.is_file() else ""
+
+
+def merge_tables(base, extra):
+    """Merge TOML tables recursively and append arrays of tables, where an
+    overlay entry replaces a shared one with the same "key" (a keybinding);
+    any other overlay value replaces the shared one."""
+    merged = dict(base)
+    is_table_list = lambda v: isinstance(v, list) and v and all(isinstance(i, dict) for i in v)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            value = merge_tables(merged[key], value)
+        elif is_table_list(value) and is_table_list(merged.get(key)):
+            taken = {item.get("key") for item in value} - {None}
+            value = [item for item in merged[key] if item.get("key") not in taken] + value
+        merged[key] = value
+    return merged
+
+
+def toml_key(key):
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else toml_value(key)
+
+
+def toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        # JSON string escapes are valid in TOML basic strings; TOML also forbids a raw DEL.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(
+            f"{toml_key(k)} = {toml_value(v)}" for k, v in value.items()
+        ) + " }"
+    raise ValueError(f"unsupported TOML value: {value!r}")
+
+
+def toml_dump(table, path=()):
+    """Write what tomllib read back as TOML: herdr's config has no include."""
+    is_table_list = lambda v: isinstance(v, list) and v and all(isinstance(i, dict) for i in v)
+    lines = [
+        f"{toml_key(k)} = {toml_value(v)}"
+        for k, v in table.items()
+        if not isinstance(v, dict) and not is_table_list(v)
+    ]
+    for key, value in table.items():
+        name = ".".join(toml_key(part) for part in (*path, key))
+        if isinstance(value, dict):
+            body = toml_dump(value, (*path, key))
+            # A table holding only subtables needs no header of its own.
+            lines += ["", body] if body.startswith("[") else ["", f"[{name}]", body]
+        elif is_table_list(value):
+            for item in value:
+                lines += ["", f"[[{name}]]", toml_dump(item, (*path, key))]
+    return "\n".join(lines).strip("\n")
+
+
+def herdr_config(repo, overlay, profile, platform):
+    """Return shared herdr config bytes, merged with the overlay's
+    herdr.<profile>.toml and then herdr.<profile>.<platform>.toml."""
+    import tomllib
+
+    # Key commands run through cmd.exe on Windows and /bin/sh elsewhere, so
+    # the shared file names the linking Python and checkout by placeholder.
+    # Windows paths can't contain a double quote. cmd.exe /c drops the first
+    # and last quote of a command that starts with one, so wrap it once more.
+    quote = (lambda s: f'"{s}"') if platform == "windows" else shlex.quote
+    merged = tomllib.loads((repo / "herdr/config.toml").read_text(encoding="utf-8"))
+    for command in merged.get("keys", {}).get("command", []):
+        filled = re.sub(
+            r"\{dotfiles\}(\S*)",
+            lambda m: quote(str(repo) + m.group(1)),
+            command["command"].replace("{python}", quote(sys.executable)),
+        )
+        if filled != command["command"]:
+            command["command"] = f'"{filled}"' if platform == "windows" else filled
+    extras = [
+        path
+        for path in (
+            overlay / f"herdr.{profile}.toml",
+            overlay / f"herdr.{profile}.{platform}.toml",
+        )
+        if path.is_file()
+    ] if overlay else []
+    for extra in extras:
+        try:
+            merged = merge_tables(merged, tomllib.loads(extra.read_text(encoding="utf-8")))
+        except tomllib.TOMLDecodeError as error:
+            raise ValueError(f"invalid TOML in {extra}: {error}") from error
+    return (toml_dump(merged) + "\n").encode()
 
 
 def check_home_integrations(installer, powershell_profile=None):
@@ -488,6 +648,83 @@ def check_home_integrations(installer, powershell_profile=None):
                     )
 
 
+def relink_hooks(repo, overlay, platform, recorded):
+    """Return the post-merge hooks to install, keyed by path.
+
+    The overlay gets the hook too, since it may hold this checkout as a
+    submodule. The hook always exits 0 so a pull never fails.
+    """
+    script = repo / ("link.ps1" if platform == "windows" else "link.sh")
+    command = ("pwsh -NoProfile -File " if platform == "windows" else "sh ") + (
+        shlex.quote(str(script).replace(chr(92), "/"))
+    )
+    relink = (
+        f"{command} || echo "
+        + shlex.quote(f"dotfiles: relink failed; fix the error above, then run: {command}")
+        + " >&2\nexit 0\n"
+    )
+    # A hook's GIT_DIR would point rev-parse at the repository being pulled.
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    hooks = {}
+    for checkout in (repo, overlay):
+        if not checkout or not (checkout / ".git").exists():
+            continue
+        hook = f"#!/bin/sh\n# {HOOK_MARK}\n"
+        if checkout != repo and repo.is_relative_to(checkout):
+            inner = repo.relative_to(checkout).as_posix()
+            entry = subprocess.run(
+                ["git", "--literal-pathspecs", "-C", str(checkout), "ls-files", "--stage", "--", inner],
+                capture_output=True, text=True, env=git_env, check=False,
+            ).stdout
+            if entry.startswith("160000 "):
+                # A pull runs this hook before it updates submodules, so the
+                # relink would use the old copy. A submodule on a branch is
+                # being worked on and is left alone.
+                top, sub = (shlex.quote(str(p).replace(chr(92), "/")) for p in (checkout, repo))
+                hook += (
+                    "(unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n"
+                    f" git -C {sub} symbolic-ref -q HEAD >/dev/null ||\n"
+                    f" git --literal-pathspecs -C {top} submodule update --init -- {shlex.quote(inner)}) || echo "
+                    + shlex.quote(f"dotfiles: could not update {inner}; relinking with the copy on disk")
+                    + " >&2\n"
+                )
+        hook += relink
+        found = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--git-path", "hooks/post-merge"],
+            capture_output=True, text=True, env=git_env, check=False,
+        )
+        raw = checkout / found.stdout.strip()
+        path = raw.resolve()
+        shared_dir = subprocess.run(
+            ["git", "-C", str(checkout), "config", "--get", "core.hooksPath"],
+            capture_output=True, text=True, env=git_env, check=False,
+        ).stdout.strip()
+        if shared_dir:
+            # That folder serves other repositories too; a hook there would
+            # relink after their pulls.
+            print(
+                f"warning: no relink hook for {checkout}: core.hooksPath is set to {shared_dir}",
+                file=sys.stderr,
+            )
+        elif found.returncode:
+            print(f"warning: no relink hook for {checkout}: {found.stderr.strip()}", file=sys.stderr)
+        elif raw.is_symlink() or (
+            path.exists()
+            and path.read_bytes() != hook.encode()
+            and digest(path.read_bytes()) != recorded.get(str(path))
+        ):
+            # Ours only while it is byte for byte what a link wrote: a symlink,
+            # another tool's hook, or our hook edited since is the user's.
+            print(
+                f"warning: keeping {path}, which dotfiles did not write or which changed since; "
+                f"pulls in {checkout} will not relink",
+                file=sys.stderr,
+            )
+        else:
+            hooks[str(path)] = hook
+    return hooks
+
+
 def plan(
     repo,
     home,
@@ -515,6 +752,17 @@ def plan(
         )
     for relative, source in configured_files(repo, platform).items():
         installer.file(relative, source)
+    # Herdr reads %APPDATA%\herdr on Windows and ~/.config/herdr elsewhere. It
+    # writes its own config from Settings, so this is always a copy, never a link,
+    # and a config herdr rewrote skips only herdr instead of stopping the link.
+    installer.file(
+        "AppData/Roaming/herdr/config.toml"
+        if platform == "windows"
+        else ".config/herdr/config.toml",
+        "herdr/config.toml",
+        data=herdr_config(repo, overlay, profile, platform),
+        skip_unowned=True,
+    )
     git = "[include]\n\tpath = " + json.dumps(
         str(repo / "gitconfig").replace(chr(92), "/")
     )
@@ -527,8 +775,8 @@ def plan(
     if profile == "work":
         rules += "\n" + (repo / "agents/work.md").read_text(encoding="utf-8")
     rules += overlay_rules(overlay, f"{profile}.md")
-    for relative in ("AGENTS.md", ".codex/AGENTS.md"):
-        installer.block(relative, rules, markdown=True)
+    installer.block(".codex/AGENTS.md", rules, markdown=True)
+    installer.retire_home_agents()
     # Claude-only mechanics (its tools, hooks, permission modes) stay out of
     # the harness-neutral files above.
     claude_rules = rules + overlay_rules(overlay, f"{profile}.claude.md")
@@ -645,6 +893,7 @@ def plan(
     # Additions cannot replace shared files, generated blocks, or ownership state.
     for relative, source in additions.items():
         installer.file(relative, source, overlay)
+    installer.hooks = relink_hooks(repo, overlay, platform, installer.old.get("hooks", {}))
     return installer
 
 
@@ -659,6 +908,17 @@ def main(argv=None):
     try:
         home = Path.home()
         copilot_home = Path(os.environ.get("COPILOT_HOME", home / ".copilot"))
+        # Without --profile, rerun with what the last link recorded.
+        state = read_json(home / ".config/dotfiles/state.json", {})
+        if not args.profile and isinstance(state, dict) and state.get("profile"):
+            args.profile = state["profile"]
+            if not args.overlay and state.get("overlay"):
+                args.overlay = Path(state["overlay"])
+                if not args.overlay.is_dir():
+                    raise ValueError(
+                        f"recorded overlay no longer exists: {args.overlay}; restore "
+                        "it, or relink with --profile and the --overlay to use"
+                    )
         profile = resolve_profile(args.profile, home)
         platform = "windows" if os.name == "nt" else sys.platform
         installer = plan(

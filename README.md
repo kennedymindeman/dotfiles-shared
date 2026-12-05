@@ -117,16 +117,15 @@ and restricts sensitive paths. Outbound internet remains allowed.
 
 ## Install agent skills
 
-The shared agents are small single-job agents. The `builder` and `researcher`
-agents preload skills from [kennedymindeman/skills](https://github.com/kennedymindeman/skills),
-and `researcher` also preloads `research` from [mattpocock/skills](https://github.com/mattpocock/skills).
-The shared rules in `agents/core.md` point to `review-evidence` from the same repo.
+The shared agents are small single-job agents. The `builder`, `general-purpose`,
+`researcher`, and `reviewer` agents preload skills from [kennedymindeman/skills](https://github.com/kennedymindeman/skills),
+and the Copilot `researcher` also preloads `research` from [mattpocock/skills](https://github.com/mattpocock/skills).
 Install those skills for each agent harness you use:
 
 ```sh
-npx skills add kennedymindeman/skills -g -a claude-code -s builder-rules researcher-rules fetch-media review-evidence -y
+npx skills add kennedymindeman/skills -g -a claude-code -s subagent-rules builder-rules researcher-rules fetch-media review-evidence -y
 npx skills add mattpocock/skills -g -a claude-code -s research -y
-npx skills add kennedymindeman/skills -g -a github-copilot -s builder-rules researcher-rules fetch-media review-evidence -y
+npx skills add kennedymindeman/skills -g -a github-copilot -s subagent-rules builder-rules researcher-rules fetch-media review-evidence -y
 npx skills add mattpocock/skills -g -a github-copilot -s research -y
 npx skills add kennedymindeman/skills -g -a codex -s review-evidence -y
 ```
@@ -139,14 +138,43 @@ and update it when a new Opus ships.
 
 ## Update or change profiles
 
-The profile resolves from `--profile`, then `DOTFILES_ENV`, then `~/.dotfiles-env`.
-There is no default. Invalid or absent choices stop before configuration writes.
+The profile resolves from `--profile`, then the profile and overlay recorded by
+the last link, then `DOTFILES_ENV`, then `~/.dotfiles-env`. There is no default.
+Invalid or absent choices stop before configuration writes. A rerun without
+`--profile` stops if the recorded overlay no longer exists.
 `--dry-run` validates conflicts and prints planned changes without writing files.
 
-Rerun the linker after updating this checkout. It records installed files and
-managed blocks in `~/.config/dotfiles/state.json`. Before replacing a file it saves
-its previous contents under `~/.config/dotfiles/backups/`. Unix config symlinks load
+To pick up changes, pull; the hook relinks. The linker installs a `post-merge`
+Git hook in this checkout, and in the overlay when it is a Git checkout, that
+reruns the linker with the recorded profile and overlay. When the overlay holds
+this checkout as a submodule, the overlay's hook first updates the submodule to
+the commit the overlay records. It leaves a submodule that is on a branch
+alone; relink by hand after you finish there. The hook never fails
+the pull: on a linker error it prints the error and the command to rerun. The
+linker leaves an existing hook in place and prints a warning when it did not
+write that hook, when the hook was edited after a link, or when it is a symlink.
+It also installs nothing when `core.hooksPath` is set, since that folder serves
+other repositories. In each case, relink by hand in that checkout. Claude Code's SessionStart freshness hook also
+reports when `~/.claude/CLAUDE.md` is older than this checkout's rules.
+
+To relink by hand, run the linker without arguments to reuse the recorded
+profile and overlay:
+
+```sh
+git pull
+./link.sh
+```
+
+On Windows, run `git pull` and then `.\link.ps1`; the hook needs PowerShell 7
+(`pwsh`). Passing `--profile` without `--overlay` removes the overlay (see below).
+
+The linker records installed files and managed blocks in
+`~/.config/dotfiles/state.json`. Before replacing a file it saves its previous
+contents under `~/.config/dotfiles/backups/`. Unix config symlinks load other
 updates from this checkout immediately; Windows copies refresh when relinked.
+Agent rules go to `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and
+`~/.copilot/copilot-instructions.md`. The linker removes the managed block that
+earlier versions wrote to `~/AGENTS.md`, keeping any other text in that file.
 
 To change a previously installed `home` profile to `work`, use this repository
 with `--profile work`. The linker removes
@@ -157,6 +185,18 @@ also require review. An old Windows `WEZTERM_CONFIG_FILE` override must be revie
 and removed from the user environment before switching. Backups can contain personal
 settings, so migrating an existing personal account does not sanitize that account.
 Restart shells, tmux servers, and agent sessions after migration to clear loaded code.
+
+## Use the herdr keys
+
+The shared herdr config adds two keys. Both run scripts in `herdr/` from this
+checkout with the Python that ran the link, so relink after removing that Python.
+
+| Key | Action |
+| --- | --- |
+| `prefix+a` | Focus the next agent waiting on you: blocked agents first, then finished ones, newest finish first. Repeat presses cycle. |
+| `prefix+/` | Prompt for a word, search the titles and conversations of Copilot sessions open in herdr, pick one in fzf with snippet previews, and focus its tab. |
+
+An overlay `[[keys.command]]` with the same `key` replaces either binding.
 
 ## Add a private overlay
 
@@ -182,7 +222,7 @@ sh ~/dotfiles-shared/link.sh --profile work --overlay ~/dotfiles-work
 ```
 
 Use `--profile home` with the separate home overlay on personal machines.
-Always pass `--overlay` when retaining it: omission removes the previous overlay's
+With `--profile`, always pass `--overlay` when retaining it: omission removes the previous overlay's
 unchanged owned files and replaces its managed blocks with shared configuration.
 Selecting another overlay performs the same cleanup before installing its additions.
 Existing references to the previous overlay outside managed blocks require review.
@@ -206,6 +246,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 | `zshrc.<profile>`, `bashrc.<profile>` | Sourced after the corresponding shared shell setup on Unix |
 | `tmux.<profile>.conf` | Sourced after shared tmux on Unix |
 | `powershell/profile.<profile>.ps1` | Sourced after shared PowerShell setup on Windows |
+| `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, arrays of tables such as `[[keys.command]]` append and an entry with the same `key` replaces the shared one, other values replace), e.g. `terminal.default_shell`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
 | `copilot/subagents.json` | Merged subagent fields; unchanged owned fields removed when no longer configured |
 | `copilot/sensitive.json` | Extra secrets for Copilot, e.g. `{"env": ["EXAMPLE_TOKEN"], "paths": [".config/example"]}`; `env` names join `--secret-env-vars`, home-relative `/`-separated `paths` join the sandbox deny list and launch refusal; invalid files fail linking and refuse launch |
 

@@ -1,6 +1,6 @@
 ---
 name: wizards
-description: Builds a wizard that walks the user through steps only they can perform, as a uv Python script on the shared wizardlib. Use whenever asked to make, write, or build a wizard, and when a step the user must do by hand has more than one action, or involves a login, credential, or value they type. Takes precedence over any other wizard skill or bash wizard template.
+description: Builds a uv Python wizard for steps only the user can do. Use when asked to build a wizard, or a manual step has several actions, a login, a credential, or a typed value.
 ---
 
 # Wizards
@@ -18,7 +18,7 @@ A wizard covers only the steps that need my hands: a sign-in, a passkey or MFA t
 
 ## Shared library
 
-Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.config/dotfiles/wizardlib.py`, so all wizards look the same. It draws output with rich, prompts with click, and shows select lists with questionary, so wizards require uv: list those three packages in the script's dependency block as in the template. Import it with `sys.path.insert(0, os.path.expanduser("~/.config/dotfiles"))`, then `import wizardlib as w`. A wizard exits with one line when stdin is not a terminal.
+Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.config/dotfiles/wizardlib.py`, so all wizards look the same. It draws output with rich, prompts with click, and shows select lists with questionary, so wizards require uv: list those three packages in the script's dependency block as in the template. Import it with `sys.path.insert(0, str(Path.home() / ".config/dotfiles"))`, then `import wizardlib as w`. A wizard exits with one line when stdin is not a terminal.
 
 ```python
 #!/usr/bin/env -S uv run --script
@@ -26,14 +26,14 @@ Build every wizard on `wizardlib`, which the dotfiles linker installs at `~/.con
 # requires-python = ">=3.12"
 # dependencies = ["click>=8.5,<9", "rich>=15,<16", "questionary>=2.1,<3"]
 # ///
-import os
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, os.path.expanduser("~/.config/dotfiles"))
+sys.path.insert(0, str(Path.home() / ".config/dotfiles"))
 import wizardlib as w
 
-ENV = os.path.expanduser("~/.config/example/example.env")
+ENV = Path.home() / ".config/example/example.env"
 URL = "https://example.com/settings/keys"
 
 wiz = w.Wizard("Example API key", 2, intro=[f"Saves EXAMPLE_API_KEY to {ENV}"])
