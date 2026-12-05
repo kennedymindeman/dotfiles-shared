@@ -331,7 +331,10 @@ class LiteralLineTests(unittest.TestCase):
                     self.assertIn(f"> Stage 1 of 3 - {name}", lines)
                     self.assertIn("! Finished with steps left", lines)
                     self.assertIn("ok Done", lines)
-                    self.assertIn("-" * width, lines)
+                    # rich keeps the last column free on a legacy Windows
+                    # console (any non-VT stream there, as on CI).
+                    rule = width - lib.console.legacy_windows
+                    self.assertIn("-" * rule, lines)
 
 
 class StatusTests(unittest.TestCase):
