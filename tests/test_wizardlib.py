@@ -95,7 +95,7 @@ class PromptTests(unittest.TestCase):
     def test_ask_keeps_current_on_enter(self):
         value, out, _ = self.run_with("\n", w.ask, "Name", current="old")
         self.assertEqual(value, "old")
-        self.assertIn("[Enter keeps current]", out)
+        self.assertIn("[Enter keeps old]", out)
 
     def test_ask_requires_a_value(self):
         value, out, _ = self.run_with("\n  \nnew\n", w.ask, "Name")

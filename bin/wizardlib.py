@@ -205,7 +205,7 @@ def confirm(question: str) -> bool:
 
 def ask(prompt: str, current: str | None = None, required: bool = True) -> str:
     """Visible input. Enter keeps `current` when one is given."""
-    hint = " [Enter keeps current]" if current else ""
+    hint = f" [Enter keeps {current}]" if current else ""
     while True:
         value: str = _prompt(
             click.prompt,
