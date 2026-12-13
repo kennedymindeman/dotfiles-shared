@@ -811,6 +811,7 @@ class RecordTests(unittest.TestCase):
             ],
         )
 
+    @skip_sigint
     def test_watchdog_ignores_modules_in_the_working_directory(self):
         work = self.tmp / "work"
         work.mkdir()
@@ -831,6 +832,7 @@ class RecordTests(unittest.TestCase):
         [run] = self.runs()
         self.assertIn("000.mov", [p.name for p in run.iterdir()])
 
+    @skip_sigint
     def test_finish_inside_private_starts_no_new_segment(self):
         proc = self.run_wizard(
             """\
@@ -846,6 +848,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in run.iterdir()), ["000.mov", "steps.jsonl"])
         self.assertNotIn(w.PERMISSION_HINT, proc.stdout)
 
+    @skip_sigint
     def test_a_second_wizard_logs_an_exception_once(self):
         proc = self.run_wizard(
             """\
