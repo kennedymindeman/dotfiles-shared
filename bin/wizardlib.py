@@ -12,15 +12,26 @@ Output goes through rich, prompts through click, select lists through
 questionary. Prompts exit with one line when stdin is not a terminal; tests
 drive them by patching `_require_terminal` and feeding input through
 click.testing.CliRunner().isolation(input=...).
+
+Running any wizard with --record (macOS) records the screen in segments plus
+a JSON-lines step log under ~/.local/state/wizard-recordings/; see _Recorder.
 """
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import json
 import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from pathlib import Path
 from typing import NoReturn, TypeVar, Union
 
 import click
@@ -76,13 +87,189 @@ else:
     ]
 
 
+RECORDINGS = Path.home() / ".local/state/wizard-recordings"
+KEEP_DAYS = 14
+SCREENCAPTURE = ["screencapture", "-v", "-x"]  # whole screen, no sound
+START_CHECK = 0.5  # seconds screencapture must stay up to count as started
+PERMISSION_HINT = (
+    "screen recording didn't start; allow your terminal in System Settings > "
+    "Privacy & Security > Screen & System Audio Recording, then re-run. "
+    "Continuing without video."
+)
+
+
+class _Recorder:
+    """One --record run: video segments 000.mov, 001.mov, ... and steps.jsonl.
+
+    screencapture can't pause, so hiding the screen (ask_secret, w.private)
+    ends a segment and showing it again starts the next. Each log line names
+    its segment and the offset into it (null while hidden), so a frame can be
+    pulled with `ffmpeg -ss <offset> -i <segment>`."""
+
+    def __init__(self, title: str) -> None:
+        RECORDINGS.mkdir(mode=0o700, parents=True, exist_ok=True)
+        slug = re.sub(r"[^a-z0-9]+", "-", str(title).lower()).strip("-") or "wizard"
+        base = f"{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
+        self.dir, n = RECORDINGS / base, 1
+        while True:  # two runs started in the same second
+            try:
+                self.dir.mkdir(mode=0o700)
+                break
+            except FileExistsError:
+                n += 1
+                self.dir = RECORDINGS / f"{base}-{n}"
+        fd = os.open(self.dir / "steps.jsonl", os.O_WRONLY | os.O_CREAT, 0o600)
+        # Line buffered, so every event logged before a crash is on disk.
+        self.log_file = os.fdopen(fd, "w", buffering=1)
+        self.t0 = time.monotonic()
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.segment, self.seg_start, self.next_segment = "", 0.0, 0
+        self.hide_depth, self.video = 0, True
+        self.start()
+
+    def start(self) -> None:
+        if not self.video:
+            return
+        name = f"{self.next_segment:03d}.mov"
+        seg_start = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                [*SCREENCAPTURE, str(self.dir / name)],
+                # screencapture -v stops on any typed character it reads.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            proc.wait(timeout=START_CHECK)
+        except subprocess.TimeoutExpired:
+            self.proc, self.segment, self.seg_start = proc, name, seg_start
+            self.next_segment += 1
+            return
+        except OSError:
+            pass
+        self.video = False  # warn once, keep the step log
+        warn(PERMISSION_HINT)
+
+    def stop(self) -> None:
+        if self.proc is None:
+            return
+        self.proc.send_signal(signal.SIGINT)  # finalizes the movie file
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            (self.dir / self.segment).chmod(0o600)
+        self.proc = None
+
+    @contextlib.contextmanager
+    def hidden(self) -> Iterator[None]:
+        self.hide_depth += 1
+        if self.hide_depth == 1:
+            self.stop()
+        try:
+            yield
+        except BaseException:
+            self.hide_depth -= 1  # no new segment just to exit
+            raise
+        self.hide_depth -= 1
+        if self.hide_depth == 0:
+            self.start()
+
+    def log(self, event: str, **fields: object) -> None:
+        now = time.monotonic()
+        on = self.proc is not None
+        line = {
+            "elapsed": round(now - self.t0, 2),
+            "segment": self.segment if on else None,
+            "offset": round(now - self.seg_start, 2) if on else None,
+            "event": event,
+            **fields,
+        }
+        self.log_file.write(json.dumps(line) + "\n")
+
+
+_rec: _Recorder | None = None
+
+
+def _log(event: str, **fields: object) -> None:
+    if _rec is not None:
+        _rec.log(event, **fields)
+
+
+def _end_recording(keep: bool) -> Path | None:
+    """Stop the run; return its directory when kept, else delete it."""
+    global _rec
+    rec, _rec = _rec, None
+    if rec is None:
+        return None
+    rec.stop()
+    rec.log_file.close()
+    if keep:
+        return rec.dir
+    shutil.rmtree(rec.dir)
+    return None
+
+
+def _end_at_exit() -> None:
+    """die, Ctrl-C, or an exception: keep the run and say where it is."""
+    kept = _end_recording(keep=True)
+    if kept is not None:
+        note(f"recording kept in {kept}")
+
+
+def _log_exception(prev: Callable[..., object]) -> Callable[..., object]:
+    def hook(tp: type[BaseException], value: BaseException, tb: object) -> None:
+        _log("exception", type=tp.__name__)  # not the message: it may hold a value
+        prev(tp, value, tb)
+
+    return hook
+
+
+def _prune_recordings() -> None:
+    cutoff = time.time() - KEEP_DAYS * 86400
+    with contextlib.suppress(FileNotFoundError):
+        for entry in RECORDINGS.iterdir():
+            if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def private(reason: str) -> Iterator[None]:
+    """Stop recording for the body: wrap sign-ins, MFA, and any screen that
+    shows a key, recovery code, or token. A no-op without --record."""
+    if _rec is None:
+        yield
+        return
+    _log("private start", reason=reason)
+    with _rec.hidden():
+        yield
+    _log("private end", reason=reason)
+
+
+class _TodoList(list):  # type: ignore[type-arg]
+    def append(self, item: str) -> None:
+        super().append(item)
+        _log("todo", item=str(item))
+
+
 class Wizard:
     def __init__(self, title: str, total: int, intro: Iterable[str] = ()) -> None:
         self.title, self.total, self.intro = title, total, intro
         self.index = 0
         # (key, path) pairs written this run
         self.written: list[tuple[str, str]] = []
-        self.todo: list[str] = []  # things left for the human
+        self.todo: list[str] = _TodoList()  # things left for the human
+        _prune_recordings()
+        # Consumed here so wizards that parse their own args never see it.
+        if "--record" in sys.argv[1:]:
+            sys.argv[1:] = [a for a in sys.argv[1:] if a != "--record"]
+            global _rec
+            if _rec is None:
+                _rec = _Recorder(title)
+                atexit.register(_end_at_exit)
+                sys.excepthook = _log_exception(sys.excepthook)
 
     # screens
     def clear(self) -> None:
@@ -90,6 +277,7 @@ class Wizard:
 
     def banner(self) -> None:
         _require_terminal()
+        _log("banner", title=str(self.title))
         self.clear()
         body = [f"{self.total} stages", "", *self.intro]
         body.append("Stop any time with Ctrl-C and re-run later.")
@@ -106,6 +294,7 @@ class Wizard:
         self.clear()
         self.index += 1
         heading = f"{STAGE} Stage {self.index} of {self.total} {SEP} {name}"
+        _log("stage", index=self.index, name=str(name))
         console.print(Text(heading, style="bold blue"))
         console.print(Rule(characters=RULE, style="blue"))
 
@@ -124,6 +313,10 @@ class Wizard:
             warn("still to do by hand:")
             for item in self.todo:
                 note(f"  - {item}")
+        _log("finish", ok=ok)
+        kept = _end_recording(keep=not ok or bool(self.todo))
+        if kept is not None:
+            note(f"recording kept in {kept}")
 
     def write_env(self, path: StrPath, key: str, value: str) -> None:
         write_env(path, key, value)
@@ -148,6 +341,7 @@ def note(msg: str) -> None:
 
 
 def warn(msg: str) -> None:
+    _log("warn", message=str(msg))
     console.print(Text.assemble("  ", (f"{WARN} {msg}", "yellow")))
 
 
@@ -156,6 +350,7 @@ def ok(msg: str) -> None:
 
 
 def die(msg: str, code: int = 1) -> NoReturn:
+    _log("die", message=str(msg), code=code)
     err_console.print(Text.assemble("  ", (f"{CROSS} {msg}", "red")))
     sys.exit(code)
 
@@ -196,15 +391,23 @@ def _prompt(fn: Callable[..., _T], *args: object, **kwargs: object) -> _T:
 
 
 def pause(msg: str = "Press Enter to continue") -> None:
-    _prompt(click.prompt, f"  {msg}", default="", show_default=False, prompt_suffix=" ")
+    answer = _prompt(
+        click.prompt, f"  {msg}", default="", show_default=False, prompt_suffix=" "
+    )
+    _log("pause", prompt=str(msg), answer=answer)
 
 
 def confirm(question: str) -> bool:
-    return _prompt(click.confirm, f"  {question}", default=False)
+    answer = _prompt(click.confirm, f"  {question}", default=False)
+    _log("confirm", prompt=str(question), answer=answer)
+    return answer
 
 
-def ask(prompt: str, current: str | None = None, required: bool = True) -> str:
-    """Visible input. Enter keeps `current` when one is given."""
+def ask(
+    prompt: str, current: str | None = None, required: bool = True, private: bool = False
+) -> str:
+    """Visible input. Enter keeps `current` when one is given. `private` keeps
+    the answer out of a --record step log."""
     hint = f" [Enter keeps {current}]" if current else ""
     while True:
         value: str = _prompt(
@@ -215,29 +418,37 @@ def ask(prompt: str, current: str | None = None, required: bool = True) -> str:
             prompt_suffix=" ",
         ).strip()
         if not value and current:
-            return current
+            value = current
         if value or not required:
+            if private:
+                _log("ask", prompt=str(prompt))
+            else:
+                _log("ask", prompt=str(prompt), answer=value)
             return value
         warn("a value is required")
 
 
 def ask_secret(prompt: str, current: str | None = None) -> str:
-    """Hidden input. Enter keeps `current` when one is given; it is never shown."""
+    """Hidden input. Enter keeps `current` when one is given; it is never shown.
+    Under --record the video stops for the prompt, since the secret is often on
+    screen while it is copied, and the value is never logged."""
     hint = " [Enter keeps current]" if current else ""
-    while True:
-        value: str = _prompt(
-            click.prompt,
-            f"  {prompt}{hint}",
-            default="",
-            show_default=False,
-            hide_input=True,
-            prompt_suffix=" ",
-        ).strip()
-        if not value and current:
-            return current
-        if value:
-            return value
-        warn("a value is required")
+    _log("ask_secret", prompt=str(prompt))
+    with _rec.hidden() if _rec is not None else contextlib.nullcontext():
+        while True:
+            value: str = _prompt(
+                click.prompt,
+                f"  {prompt}{hint}",
+                default="",
+                show_default=False,
+                hide_input=True,
+                prompt_suffix=" ",
+            ).strip()
+            if not value and current:
+                return current
+            if value:
+                return value
+            warn("a value is required")
 
 
 def select(prompt: str, choices: Sequence[str]) -> str:
@@ -246,6 +457,7 @@ def select(prompt: str, choices: Sequence[str]) -> str:
     value: str | None = questionary.select(prompt, choices=choices).ask()
     if value is None:
         die("Stopped. Re-run any time.")
+    _log("select", prompt=str(prompt), answer=value)
     return value
 
 
