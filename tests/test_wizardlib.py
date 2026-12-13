@@ -811,6 +811,56 @@ class RecordTests(unittest.TestCase):
             ],
         )
 
+    def test_watchdog_ignores_modules_in_the_working_directory(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        marker = self.tmp / "planted-ran"
+        (work / "threading.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+        kwargs = self.wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            wiz.todo.append("keep the run")
+            wiz.finish(ok=True)
+            """,
+            ["--record"],
+        )
+        proc = subprocess.run(**kwargs, cwd=work, capture_output=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(marker.exists())
+        [run] = self.runs()
+        self.assertIn("000.mov", [p.name for p in run.iterdir()])
+
+    def test_finish_inside_private_starts_no_new_segment(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            with w.private("sign in"):
+                wiz.finish(ok=False)
+            """,
+            "--record",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        [run] = self.runs()
+        self.assertEqual(sorted(p.name for p in run.iterdir()), ["000.mov", "steps.jsonl"])
+        self.assertNotIn(w.PERMISSION_HINT, proc.stdout)
+
+    def test_a_second_wizard_logs_an_exception_once(self):
+        proc = self.run_wizard(
+            """\
+            first = w.Wizard("First", 1)
+            first.finish(ok=False)
+            second = w.Wizard("Second", 1)
+            raise ValueError("boom")
+            """,
+            "--record",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        last = self.runs()[-1]
+        got = [e["event"] for e in self.events(last)]
+        self.assertEqual(got.count("exception"), 1, got)
+
     def test_unreadable_recordings_path_does_not_stop_wizards(self):
         self.rec.write_text("not a directory")
         with mock.patch.object(w, "RECORDINGS", self.rec):

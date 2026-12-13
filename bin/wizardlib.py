@@ -150,16 +150,17 @@ class _Recorder:
         self.proc: subprocess.Popen[bytes] | None = None
         self.segment, self.seg_start, self.next_segment = "", 0.0, 0
         self.hide_depth, self.video = 0, True
+        self.ended = False  # finish() inside a private block starts no segment
         self.start()
 
     def start(self) -> None:
-        if not self.video:
+        if not self.video or self.ended:
             return
         name = f"{self.next_segment:03d}.mov"
         seg_start = time.monotonic()
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-c", WATCHDOG, *SCREENCAPTURE, str(self.dir / name)],
+                [sys.executable, "-I", "-c", WATCHDOG, *SCREENCAPTURE, str(self.dir / name)],
                 # The recorder's own stdin is DEVNULL: screencapture -v stops
                 # on any typed character it reads.
                 stdin=subprocess.PIPE,
@@ -219,6 +220,7 @@ class _Recorder:
 
 
 _rec: _Recorder | None = None
+_hooked = False  # atexit, excepthook and SIGTERM are installed once per process
 
 
 def _log(event: str, **fields: object) -> None:
@@ -232,6 +234,7 @@ def _end_recording(keep: bool) -> Path | None:
     rec, _rec = _rec, None
     if rec is None:
         return None
+    rec.ended = True
     rec.stop()
     rec.log_file.close()
     if keep:
@@ -297,9 +300,11 @@ class Wizard:
         self.written: list[tuple[str, str]] = []
         self.todo: list[str] = _TodoList()  # things left for the human
         _prune_recordings()
-        global _rec
+        global _rec, _hooked
         if _RECORD and _rec is None:
             _rec = _Recorder(title)
+        if _RECORD and not _hooked:
+            _hooked = True
             atexit.register(_end_at_exit)
             sys.excepthook = _log_exception(sys.excepthook)
             # Python's default SIGTERM action skips atexit.
