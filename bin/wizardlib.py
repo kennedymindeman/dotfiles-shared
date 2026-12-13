@@ -96,6 +96,31 @@ PERMISSION_HINT = (
     "Privacy & Security > Screen & System Audio Recording, then re-run. "
     "Continuing without video."
 )
+# Runs screencapture as its child and stops it with SIGINT when its stdin
+# closes: when the wizard calls stop(), or when the wizard dies by any means,
+# SIGKILL included, since the kernel closes the pipe either way.
+WATCHDOG = """\
+import os, signal, subprocess, sys, threading
+rec = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+signal.signal(signal.SIGINT, signal.SIG_IGN)  # after Popen: rec must not inherit it
+def watch():
+    os.read(0, 1)  # the wizard never writes: returns when the pipe closes
+    if rec.poll() is None:
+        rec.send_signal(signal.SIGINT)  # finalizes the movie file
+        try:
+            rec.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            rec.kill()
+threading.Thread(target=watch, daemon=True).start()
+os._exit(rec.wait())  # skip teardown while the reader thread is blocked
+"""
+
+# Taken out of sys.argv on import, before a wizard's own argument parsing
+# (click, argparse) runs and rejects it; Wizard() starts the recording.
+_RECORD = "--record" in sys.argv[1:]
+if _RECORD:
+    sys.argv[1:] = [a for a in sys.argv[1:] if a != "--record"]
 
 
 class _Recorder:
@@ -134,9 +159,10 @@ class _Recorder:
         seg_start = time.monotonic()
         try:
             proc = subprocess.Popen(
-                [*SCREENCAPTURE, str(self.dir / name)],
-                # screencapture -v stops on any typed character it reads.
-                stdin=subprocess.DEVNULL,
+                [sys.executable, "-c", WATCHDOG, *SCREENCAPTURE, str(self.dir / name)],
+                # The recorder's own stdin is DEVNULL: screencapture -v stops
+                # on any typed character it reads.
+                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -153,12 +179,9 @@ class _Recorder:
     def stop(self) -> None:
         if self.proc is None:
             return
-        self.proc.send_signal(signal.SIGINT)  # finalizes the movie file
-        try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
+        assert self.proc.stdin is not None
+        self.proc.stdin.close()  # the watchdog stops the recorder and exits
+        self.proc.wait()
         with contextlib.suppress(FileNotFoundError):
             (self.dir / self.segment).chmod(0o600)
         self.proc = None
@@ -168,16 +191,21 @@ class _Recorder:
         self.hide_depth += 1
         if self.hide_depth == 1:
             self.stop()
+        exiting = False
         try:
             yield
-        except BaseException:
-            self.hide_depth -= 1  # no new segment just to exit
+        except (SystemExit, KeyboardInterrupt):
+            exiting = True  # no new segment just to exit
             raise
-        self.hide_depth -= 1
-        if self.hide_depth == 0:
-            self.start()
+        finally:
+            # A caught exception (a retried sign-in) still resumes the video.
+            self.hide_depth -= 1
+            if self.hide_depth == 0 and not exiting:
+                self.start()
 
     def log(self, event: str, **fields: object) -> None:
+        if self.hide_depth:
+            fields.pop("answer", None)  # nothing typed while hidden is logged
         now = time.monotonic()
         on = self.proc is not None
         line = {
@@ -229,7 +257,7 @@ def _log_exception(prev: Callable[..., object]) -> Callable[..., object]:
 
 def _prune_recordings() -> None:
     cutoff = time.time() - KEEP_DAYS * 86400
-    with contextlib.suppress(FileNotFoundError):
+    with contextlib.suppress(OSError):  # best effort: never stop a wizard
         for entry in RECORDINGS.iterdir():
             if entry.is_dir() and entry.stat().st_mtime < cutoff:
                 shutil.rmtree(entry, ignore_errors=True)
@@ -237,15 +265,22 @@ def _prune_recordings() -> None:
 
 @contextlib.contextmanager
 def private(reason: str) -> Iterator[None]:
-    """Stop recording for the body: wrap sign-ins, MFA, and any screen that
-    shows a key, recovery code, or token. A no-op without --record."""
+    """Stop recording for the body and log its prompts without their answers:
+    wrap sign-ins, MFA, and any screen that shows a key, recovery code, or
+    token. A no-op without --record."""
     if _rec is None:
         yield
         return
     _log("private start", reason=reason)
-    with _rec.hidden():
-        yield
-    _log("private end", reason=reason)
+    try:
+        with _rec.hidden():
+            yield
+    finally:
+        _log("private end", reason=reason)
+
+
+def _exit_on_sigterm(signum: int, frame: object) -> None:
+    sys.exit(128 + signum)  # runs atexit, which stops the recorder and keeps the run
 
 
 class _TodoList(list):  # type: ignore[type-arg]
@@ -262,14 +297,14 @@ class Wizard:
         self.written: list[tuple[str, str]] = []
         self.todo: list[str] = _TodoList()  # things left for the human
         _prune_recordings()
-        # Consumed here so wizards that parse their own args never see it.
-        if "--record" in sys.argv[1:]:
-            sys.argv[1:] = [a for a in sys.argv[1:] if a != "--record"]
-            global _rec
-            if _rec is None:
-                _rec = _Recorder(title)
-                atexit.register(_end_at_exit)
-                sys.excepthook = _log_exception(sys.excepthook)
+        global _rec
+        if _RECORD and _rec is None:
+            _rec = _Recorder(title)
+            atexit.register(_end_at_exit)
+            sys.excepthook = _log_exception(sys.excepthook)
+            # Python's default SIGTERM action skips atexit.
+            if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+                signal.signal(signal.SIGTERM, _exit_on_sigterm)
 
     # screens
     def clear(self) -> None:
