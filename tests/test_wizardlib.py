@@ -418,13 +418,49 @@ class EncodingTests(unittest.TestCase):
 
 FAKE_SCREENCAPTURE = """\
 import os, sys, time
+mic = "-g" in sys.argv
+if mic and os.environ.get("FAKE_NO_MIC"):
+    sys.exit("No capture audio device available.")
 with open(sys.argv[-1], "w") as f:
-    f.write(f"fake video pid={os.getpid()}")
+    f.write(f"fake video {os.path.basename(sys.argv[-1])} mic={int(mic)} pid={os.getpid()}")
 try:
     while True:
         time.sleep(0.05)
 except KeyboardInterrupt:
     pass
+"""
+
+# afconvert stand-in: the "audio" is the fake movie's text.
+FAKE_AFCONVERT = """\
+import shutil, sys
+shutil.copyfile(sys.argv[-2], sys.argv[-1])
+"""
+
+# whisper-cli stand-in: one phrase naming the segment it heard, one silence
+# marker, after a delay so a test can tell whether the wizard waited for it.
+# Like the real one, a segment starts early, at the end of the silence before
+# it; DTW token timing (t_dtw, in centiseconds) has the true start.
+FAKE_WHISPER = """\
+import json, os, re, sys, time
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+args = {flag: arg(flag) for flag in ("-m", "-f", "-of")}
+if not os.path.isfile(args["-m"]) or "-ojf" not in sys.argv:
+    sys.exit(2)
+heard = open(args["-f"]).read()
+if "mic=1" not in heard:
+    sys.exit(3)
+time.sleep(float(os.environ.get("FAKE_WHISPER_DELAY", "0")))
+segment = re.search(r"\\d{3}\\.mov", heard).group()
+dtw = 180 if "--dtw" in sys.argv and arg("--dtw") == "tiny" else -1
+phrases = [
+    {"offsets": {"from": 0, "to": 2900}, "text": f" Said in {segment}.", "tokens": [
+        {"text": "[_BEG_]", "t_dtw": 0}, {"text": " Said", "t_dtw": dtw},
+    ]},
+    {"offsets": {"from": 2900, "to": 4000}, "text": " [BLANK_AUDIO]", "tokens": []},
+]
+with open(args["-of"] + ".json", "w") as f:
+    json.dump({"transcription": phrases}, f)
 """
 
 WIZARD_PRELUDE = """\
@@ -435,6 +471,9 @@ sys.path.insert(0, os.environ["WIZARDLIB_DIR"])
 import wizardlib as w
 w.RECORDINGS = Path(os.environ["REC_DIR"])
 w.SCREENCAPTURE = json.loads(os.environ["REC_CMD"])
+w.WHISPER = json.loads(os.environ["REC_WHISPER"])
+w.WHISPER_MODELS = Path(os.environ["REC_MODELS"])
+w.AFCONVERT = json.loads(os.environ["REC_AFCONVERT"])
 w._require_terminal = lambda: None
 """
 
@@ -463,11 +502,25 @@ class RecordTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.rec = self.tmp / "recordings"
-        fake = self.tmp / "fake_screencapture.py"
-        fake.write_text(FAKE_SCREENCAPTURE)
-        self.fake = [sys.executable, str(fake)]
+        fakes = {}
+        for name, source in (
+            ("screencapture", FAKE_SCREENCAPTURE),
+            ("afconvert", FAKE_AFCONVERT),
+            ("whisper", FAKE_WHISPER),
+        ):
+            (self.tmp / f"fake_{name}.py").write_text(source)
+            fakes[name] = [sys.executable, str(self.tmp / f"fake_{name}.py")]
+        self.fake, self.whisper = fakes["screencapture"], fakes["whisper"]
+        self.afconvert = fakes["afconvert"]
+        # No model by default, so kept runs skip transcription; tests of the
+        # transcript point REC_MODELS at self.model.parent instead.
+        self.no_models = self.tmp / "no-models"
+        self.no_models.mkdir()
+        self.model = self.tmp / "models" / "ggml-tiny.bin"
+        self.model.parent.mkdir()
+        self.model.write_text("fake model")
 
-    def wizard(self, body, args, cmd=None):
+    def wizard(self, body, args, cmd=None, env=None):
         script = self.tmp / "wizard.py"
         script.write_text(WIZARD_PRELUDE + textwrap.dedent(body))
         env = {
@@ -475,7 +528,11 @@ class RecordTests(unittest.TestCase):
             "WIZARDLIB_DIR": str(BIN),
             "REC_DIR": str(self.rec),
             "REC_CMD": json.dumps(cmd or self.fake),
+            "REC_WHISPER": json.dumps(self.whisper),
+            "REC_MODELS": str(self.no_models),
+            "REC_AFCONVERT": json.dumps(self.afconvert),
             "PYTHONIOENCODING": "utf-8",
+            **(env or {}),
         }
         return {
             "args": [sys.executable, "-B", str(script), *args],
@@ -484,9 +541,9 @@ class RecordTests(unittest.TestCase):
             "env": env,
         }
 
-    def run_wizard(self, body, *args, cmd=None):
+    def run_wizard(self, body, *args, cmd=None, env=None):
         return subprocess.run(
-            **self.wizard(body, args, cmd),
+            **self.wizard(body, args, cmd, env),
             capture_output=True,
             timeout=60,
             check=False,
@@ -609,6 +666,7 @@ class RecordTests(unittest.TestCase):
                 ("todo", "002.mov", None),
                 ("warn", "002.mov", None),  # "still to do by hand:"
                 ("finish", "002.mov", None),
+                ("transcript skipped", None, None),  # no model in REC_MODELS
             ],
         )
         events = self.events(run)
@@ -669,7 +727,8 @@ class RecordTests(unittest.TestCase):
                 [run] = self.runs()
                 self.assertIn(f"recording kept in {run}", proc.stdout)
                 self.assertTrue((run / "000.mov").exists())
-                self.assertEqual(self.events(run)[-1]["event"], last)
+                got = [e["event"] for e in self.events(run)][-2:]
+                self.assertEqual(got, [last, "transcript skipped"])
                 pids = recorder_pids(run)
                 self.assertEqual(len(pids), 1)
                 self.assertEqual([p for p in pids if alive(p)], [], "recorder outlived the wizard")
@@ -808,15 +867,17 @@ class RecordTests(unittest.TestCase):
                 ("private start", "000.mov"),
                 ("die", None),
                 ("private end", None),
+                ("transcript skipped", None),
             ],
         )
 
     @skip_sigint
-    def test_watchdog_ignores_modules_in_the_working_directory(self):
+    def test_watchdog_and_transcriber_ignore_modules_in_the_working_directory(self):
         work = self.tmp / "work"
         work.mkdir()
         marker = self.tmp / "planted-ran"
-        (work / "threading.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+        for module in ("threading.py", "tempfile.py"):
+            (work / module).write_text(f"open({str(marker)!r}, 'w').close()\n")
         kwargs = self.wizard(
             """\
             wiz = w.Wizard("Demo", 1)
@@ -825,12 +886,130 @@ class RecordTests(unittest.TestCase):
             wiz.finish(ok=True)
             """,
             ["--record"],
+            env={"REC_MODELS": str(self.model.parent)},
         )
         proc = subprocess.run(**kwargs, cwd=work, capture_output=True, timeout=60, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(marker.exists())
         [run] = self.runs()
+        self.assertEqual(self.wait_for_transcript(run)["failed"], [])
+        self.assertFalse(marker.exists())
         self.assertIn("000.mov", [p.name for p in run.iterdir()])
+
+    def wait_for_transcript(self, run):
+        """The transcriber's closing line in steps.jsonl, once it is written."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            done = [e for e in self.events(run) if e["event"] == "transcript"]
+            if done:
+                return done[0]
+            time.sleep(0.1)
+        self.fail(f"no transcript event in {self.events(run)}")
+
+    def transcript(self, run):
+        return [json.loads(line) for line in (run / "transcript.jsonl").read_text().splitlines()]
+
+    @skip_sigint
+    def test_kept_run_is_transcribed_after_the_wizard_exits(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 2)
+            wiz.stage("One")
+            with w.private("sign in"):
+                pass
+            wiz.stage("Two")
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+            """,
+            "--record",
+            env={"REC_MODELS": str(self.model.parent), "FAKE_WHISPER_DELAY": "2"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        [run] = self.runs()
+        self.assertFalse((run / "transcript.jsonl").exists(), "the wizard waited for whisper")
+        self.assertEqual(self.events(run)[-1]["event"], "transcribing")
+        self.assertEqual(self.events(run)[-1]["model"], "ggml-tiny.bin")
+
+        self.assertEqual(self.wait_for_transcript(run), {
+            "event": "transcript", "phrases": 2, "failed": [],
+        })
+        self.assertEqual(
+            self.transcript(run),
+            [
+                {"segment": "000.mov", "offset": 1.8, "text": "Said in 000.mov."},
+                {"segment": "001.mov", "offset": 1.8, "text": "Said in 001.mov."},
+            ],
+        )
+        files = sorted(p.name for p in run.iterdir())
+        self.assertEqual(files, ["000.mov", "001.mov", "steps.jsonl", "transcript.jsonl"])
+        self.assertEqual(stat.S_IMODE((run / "transcript.jsonl").stat().st_mode), 0o600)
+
+    @skip_sigint
+    def test_no_mic_flag_records_video_only(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            print("ARGV", json.dumps(sys.argv[1:]))
+            wiz.stage("Only")
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+            """,
+            "--record",
+            "--no-mic",
+            "--name",
+            "x",
+            env={"REC_MODELS": str(self.model.parent)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = proc.stdout.split("ARGV ", 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(argv), ["--name", "x"])
+        [run] = self.runs()
+        self.assertIn("mic=0", (run / "000.mov").read_text())
+        self.assertEqual(sorted(p.name for p in run.iterdir()), ["000.mov", "steps.jsonl"])
+        self.assertEqual(self.events(run)[-1]["event"], "finish")
+        self.assertNotIn("Microphone", proc.stdout)
+
+    @skip_sigint
+    def test_missing_mic_warns_once_and_keeps_the_video(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            with w.private("sign in"):
+                pass
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+            """,
+            "--record",
+            env={"REC_MODELS": str(self.model.parent), "FAKE_NO_MIC": "1"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.count("Privacy & Security > Microphone"), 1, proc.stdout)
+        self.assertNotIn(w.PERMISSION_HINT, proc.stdout)
+        [run] = self.runs()
+        for movie in ("000.mov", "001.mov"):
+            self.assertIn("mic=0", (run / movie).read_text())
+        self.assertEqual(self.events(run)[-1]["event"], "finish")
+        self.assertFalse((run / "transcript.jsonl").exists())
+
+    @skip_sigint
+    def test_missing_whisper_or_model_is_noted_in_the_step_log(self):
+        cases = {
+            "no whisper-cli": (["no-such-whisper-cli"], self.model.parent, "not found"),
+            "no model": (self.whisper, self.no_models, "no ggml-*.bin model"),
+        }
+        for name, (whisper, models, reason) in cases.items():
+            with self.subTest(name):
+                proc = self.run_wizard(
+                    'wiz = w.Wizard("Demo", 1)\nwiz.stage("Only")\nwiz.finish(ok=False)\n',
+                    "--record",
+                    env={"REC_WHISPER": json.dumps(whisper), "REC_MODELS": str(models)},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                run = self.runs()[-1]
+                last = self.events(run)[-1]
+                self.assertEqual(last["event"], "transcript skipped")
+                self.assertIn(reason, last["reason"])
+                self.assertFalse((run / "transcript.jsonl").exists())
 
     @skip_sigint
     def test_finish_inside_private_starts_no_new_segment(self):
