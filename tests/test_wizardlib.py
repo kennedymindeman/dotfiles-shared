@@ -1,11 +1,15 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -16,8 +20,22 @@ from click.testing import CliRunner
 from rich.console import Console
 from rich.status import Status
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
+BIN = Path(__file__).resolve().parent.parent / "bin"
+sys.path.insert(0, str(BIN))
 import wizardlib as w
+
+
+def setUpModule():
+    # Every Wizard() prunes old recordings; keep the tests off the real ones,
+    # including fresh library copies that read the home directory on import.
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    env = mock.patch.dict(os.environ, {"HOME": home.name, "USERPROFILE": home.name})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    rec = mock.patch.object(w, "RECORDINGS", Path(home.name) / "recordings")
+    rec.start()
+    unittest.addModuleCleanup(rec.stop)
 
 
 class EnvTests(unittest.TestCase):
@@ -396,6 +414,505 @@ class EncodingTests(unittest.TestCase):
     def test_utf8_consoles_keep_glyphs(self):
         lib, _, _ = self.load("utf-8")
         self.assertEqual((lib.STAGE, lib.CHECK, lib.ARROW), ("▸", "✓", "→"))
+
+
+FAKE_SCREENCAPTURE = """\
+import os, sys, time
+with open(sys.argv[-1], "w") as f:
+    f.write(f"fake video pid={os.getpid()}")
+try:
+    while True:
+        time.sleep(0.05)
+except KeyboardInterrupt:
+    pass
+"""
+
+WIZARD_PRELUDE = """\
+import json, os, sys
+from pathlib import Path
+from click.testing import CliRunner
+sys.path.insert(0, os.environ["WIZARDLIB_DIR"])
+import wizardlib as w
+w.RECORDINGS = Path(os.environ["REC_DIR"])
+w.SCREENCAPTURE = json.loads(os.environ["REC_CMD"])
+w._require_terminal = lambda: None
+"""
+
+NO_PERMISSION = [sys.executable, "-c", "raise SystemExit(1)"]
+skip_sigint = unittest.skipIf(os.name == "nt", "stops the recorder with SIGINT")
+
+
+def recorder_pids(run):
+    return [int(m) for p in run.glob("*.mov") for m in re.findall(r"pid=(\d+)", p.read_text())]
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class RecordTests(unittest.TestCase):
+    """Runs small wizards in a child process, as a user would, with a fake
+    screencapture that writes a file and exits on SIGINT."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.rec = self.tmp / "recordings"
+        fake = self.tmp / "fake_screencapture.py"
+        fake.write_text(FAKE_SCREENCAPTURE)
+        self.fake = [sys.executable, str(fake)]
+
+    def wizard(self, body, args, cmd=None):
+        script = self.tmp / "wizard.py"
+        script.write_text(WIZARD_PRELUDE + textwrap.dedent(body))
+        env = {
+            **os.environ,
+            "WIZARDLIB_DIR": str(BIN),
+            "REC_DIR": str(self.rec),
+            "REC_CMD": json.dumps(cmd or self.fake),
+            "PYTHONIOENCODING": "utf-8",
+        }
+        return {
+            "args": [sys.executable, "-B", str(script), *args],
+            "text": True,
+            "encoding": "utf-8",
+            "env": env,
+        }
+
+    def run_wizard(self, body, *args, cmd=None):
+        return subprocess.run(
+            **self.wizard(body, args, cmd),
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+
+    def kill_wizard_mid_stage(self, kill):
+        """Start a recording wizard, kill it with `kill(proc)` once the
+        recorder is up, and return (proc, stdout, run, recorder pids)."""
+        body = """\
+            import time
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            print("READY", flush=True)
+            time.sleep(60)
+        """
+        proc = subprocess.Popen(
+            **self.wizard(body, ["--record"]), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        pids = []
+        try:
+            for line in proc.stdout:  # the stage heading comes first
+                if line.strip() == "READY":
+                    break
+            [run] = self.runs()
+            pids = recorder_pids(run)
+            self.assertEqual(len(pids), 1)
+            kill(proc)
+            out, _ = proc.communicate(timeout=30)
+            deadline = time.monotonic() + 5
+            while alive(pids[0]) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return proc, out, run, [p for p in pids if alive(p)]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            for pid in pids:  # never leave a recorder behind, even on failure
+                if alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+
+    def runs(self):
+        return sorted(self.rec.iterdir()) if self.rec.exists() else []
+
+    def events(self, run):
+        lines = (run / "steps.jsonl").read_text().splitlines()
+        return [json.loads(line) for line in lines]
+
+    def test_record_flag_is_consumed_and_recording_is_off_without_it(self):
+        body = """\
+            wiz = w.Wizard("Demo", 1)
+            print("ARGV", json.dumps(sys.argv[1:]))
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+        """
+        for args, recorded in ((["--name", "x"], False), (["--record", "--name", "x"], True)):
+            with self.subTest(args=args):
+                proc = self.run_wizard(body, *args, cmd=NO_PERMISSION)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = proc.stdout.split("ARGV ", 1)[1].splitlines()[0]
+                self.assertEqual(json.loads(argv), ["--name", "x"])
+                self.assertEqual(len(self.runs()), int(recorded))
+
+    @skip_sigint
+    def test_private_block_and_secret_prompt_split_the_video(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo wizard", 2)
+            typed = "\\n\\ny\\ns3cret-value\\nhidden-account\\nshown-region\\n"
+            with CliRunner().isolation(input=typed):
+                wiz.stage("One")
+                w.pause("Ready?")
+                with w.private("sign in"):
+                    w.pause("Signed in?")
+                wiz.stage("Two")
+                w.confirm("Go?")
+                w.ask_secret("Key")
+                w.ask("Account", private=True)
+                w.ask("Region")
+            wiz.todo.append("revoke the old key")
+            wiz.finish(ok=False)
+            # While the wizard still runs, so its watchdogs can't cover for stop().
+            import glob, re
+            movies = glob.glob(os.path.join(os.environ["REC_DIR"], "*", "*.mov"))
+            pids = [int(m) for f in movies for m in re.findall(r"pid=(\\d+)", open(f).read())]
+            def alive(pid):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                return True
+            print("RECORDERS", len(pids), "LEFT", json.dumps([p for p in pids if alive(p)]))
+            """,
+            "--record",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RECORDERS 3 LEFT []", proc.stdout)
+        [run] = self.runs()
+        self.assertTrue(run.name.startswith("demo-wizard-"), run.name)
+        files = sorted(p.name for p in run.iterdir())
+        self.assertEqual(files, ["000.mov", "001.mov", "002.mov", "steps.jsonl"])
+        self.assertIn(f"recording kept in {run}", proc.stdout)
+
+        got = [
+            (e["event"], e["segment"], e.get("prompt") or e.get("name"))
+            for e in self.events(run)
+        ]
+        self.assertEqual(
+            got,
+            [
+                ("stage", "000.mov", "One"),
+                ("pause", "000.mov", "Ready?"),
+                ("private start", "000.mov", None),
+                ("pause", None, "Signed in?"),
+                ("private end", "001.mov", None),
+                ("stage", "001.mov", "Two"),
+                ("confirm", "001.mov", "Go?"),
+                ("ask_secret", "001.mov", "Key"),
+                ("ask", "002.mov", "Account"),
+                ("ask", "002.mov", "Region"),
+                ("todo", "002.mov", None),
+                ("warn", "002.mov", None),  # "still to do by hand:"
+                ("finish", "002.mov", None),
+            ],
+        )
+        events = self.events(run)
+        self.assertEqual(events[2]["reason"], "sign in")
+        self.assertIs(events[6]["answer"], True)
+        self.assertNotIn("answer", events[8])
+        self.assertEqual(events[9]["answer"], "shown-region")
+        self.assertEqual(events[10]["item"], "revoke the old key")
+        self.assertIs(events[12]["ok"], False)
+        for e in events:
+            if e["segment"] is None:
+                self.assertIsNone(e["offset"])
+            else:
+                self.assertGreaterEqual(e["offset"], 0)
+        elapsed = [e["elapsed"] for e in events]
+        self.assertEqual(elapsed, sorted(elapsed))
+
+        for path in run.iterdir():
+            data = path.read_bytes()
+            self.assertNotIn(b"s3cret-value", data, path.name)
+            self.assertNotIn(b"hidden-account", data, path.name)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path.name)
+        self.assertEqual(stat.S_IMODE(run.stat().st_mode), 0o700)
+
+    @skip_sigint
+    def test_clean_finish_deletes_the_run(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            wiz.finish(ok=True)
+            """,
+            "--record",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.runs(), [])
+        self.assertNotIn("recording kept", proc.stdout)
+
+    @skip_sigint
+    def test_runs_that_end_badly_are_kept(self):
+        endings = {
+            "todo": ('wiz.todo.append("x")\nwiz.finish(ok=True)', 0, "finish"),
+            "not ok": ("wiz.finish(ok=False)", 0, "finish"),
+            "die": ('w.die("boom")', 1, "die"),
+            # Python re-raises an uncaught Ctrl-C as death by SIGINT.
+            "ctrl-c": ("raise KeyboardInterrupt", -2, "exception"),
+            "exception": ('raise RuntimeError("bug")', 1, "exception"),
+        }
+        for name, (ending, code, last) in endings.items():
+            with self.subTest(name):
+                for run in self.runs():
+                    for p in run.iterdir():
+                        p.unlink()
+                    run.rmdir()
+                body = 'wiz = w.Wizard("Demo", 1)\nwiz.stage("Only")\n' + ending
+                proc = self.run_wizard(body, "--record")
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                [run] = self.runs()
+                self.assertIn(f"recording kept in {run}", proc.stdout)
+                self.assertTrue((run / "000.mov").exists())
+                self.assertEqual(self.events(run)[-1]["event"], last)
+                pids = recorder_pids(run)
+                self.assertEqual(len(pids), 1)
+                self.assertEqual([p for p in pids if alive(p)], [], "recorder outlived the wizard")
+
+    @skip_sigint
+    def test_sigterm_stops_the_recorder_and_keeps_the_run(self):
+        proc, out, run, left = self.kill_wizard_mid_stage(lambda p: p.send_signal(signal.SIGTERM))
+        self.assertEqual(left, [], "recorder outlived the wizard")
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+        self.assertIn(f"recording kept in {run}", out)
+        self.assertEqual(stat.S_IMODE((run / "000.mov").stat().st_mode), 0o600)
+
+    @skip_sigint
+    def test_sigkill_stops_the_recorder(self):
+        proc, _, _, left = self.kill_wizard_mid_stage(lambda p: p.kill())
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertEqual(left, [], "recorder outlived the wizard")
+
+    def test_nothing_typed_inside_private_is_logged(self):
+        proc = self.run_wizard(
+            """\
+            import types
+            w.questionary.select = lambda *a, **k: types.SimpleNamespace(
+                ask=lambda: "picked-in-private"
+            )
+            wiz = w.Wizard("Demo", 1)
+            typed = "123456\\n\\npaused-in-private\\ny\\nshown-region\\n"
+            with CliRunner().isolation(input=typed):
+                with w.private("sign in"):
+                    w.ask("MFA code")
+                    w.ask("Account", current="kept-in-private")
+                    w.pause("Signed in?")
+                    w.confirm("Trusted device?")
+                    w.select("Which account?", ["a", "picked-in-private"])
+                w.ask("Region")
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+            """,
+            "--record",
+            cmd=NO_PERMISSION,  # the log rule holds without video too
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        [run] = self.runs()
+        events = self.events(run)
+        got = [(e["event"], e.get("prompt"), "answer" in e) for e in events[:7]]
+        self.assertEqual(
+            got,
+            [
+                ("private start", None, False),
+                ("ask", "MFA code", False),
+                ("ask", "Account", False),
+                ("pause", "Signed in?", False),
+                ("confirm", "Trusted device?", False),
+                ("select", "Which account?", False),
+                ("private end", None, False),
+            ],
+        )
+        self.assertEqual(events[7]["answer"], "shown-region")
+        log = (run / "steps.jsonl").read_text()
+        for value in ("123456", "kept-in-private", "paused-in-private", "picked-in-private"):
+            self.assertNotIn(value, log)
+
+    def test_record_works_with_a_click_wizard(self):
+        proc = self.run_wizard(
+            """\
+            import click
+
+            @click.command()
+            @click.option("--name")
+            def main(name):
+                wiz = w.Wizard("Demo", 1)
+                print("NAME", name)
+                wiz.todo.append("x")
+                wiz.finish(ok=False)
+
+            main()
+            """,
+            "--record",
+            "--name",
+            "x",
+            cmd=NO_PERMISSION,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("NAME x", proc.stdout)
+        self.assertEqual(len(self.runs()), 1)
+
+    @skip_sigint
+    def test_caught_exception_inside_private_resumes_the_video(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 2)
+            wiz.stage("One")
+            try:
+                with w.private("sign in"):
+                    raise ValueError("bad code")
+            except ValueError:
+                pass
+            wiz.stage("Two")
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+            """,
+            "--record",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        [run] = self.runs()
+        got = [(e["event"], e["segment"]) for e in self.events(run)[:4]]
+        self.assertEqual(
+            got,
+            [
+                ("stage", "000.mov"),
+                ("private start", "000.mov"),
+                ("private end", "001.mov"),
+                ("stage", "001.mov"),
+            ],
+        )
+
+    @skip_sigint
+    def test_exit_inside_private_starts_no_new_segment(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            with w.private("sign in"):
+                w.die("gave up")
+            """,
+            "--record",
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        [run] = self.runs()
+        self.assertEqual(sorted(p.name for p in run.iterdir()), ["000.mov", "steps.jsonl"])
+        got = [(e["event"], e["segment"]) for e in self.events(run)]
+        self.assertEqual(
+            got,
+            [
+                ("stage", "000.mov"),
+                ("private start", "000.mov"),
+                ("die", None),
+                ("private end", None),
+            ],
+        )
+
+    @skip_sigint
+    def test_watchdog_ignores_modules_in_the_working_directory(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        marker = self.tmp / "planted-ran"
+        (work / "threading.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+        kwargs = self.wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            wiz.todo.append("keep the run")
+            wiz.finish(ok=True)
+            """,
+            ["--record"],
+        )
+        proc = subprocess.run(**kwargs, cwd=work, capture_output=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(marker.exists())
+        [run] = self.runs()
+        self.assertIn("000.mov", [p.name for p in run.iterdir()])
+
+    @skip_sigint
+    def test_finish_inside_private_starts_no_new_segment(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            wiz.stage("Only")
+            with w.private("sign in"):
+                wiz.finish(ok=False)
+            """,
+            "--record",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        [run] = self.runs()
+        self.assertEqual(sorted(p.name for p in run.iterdir()), ["000.mov", "steps.jsonl"])
+        self.assertNotIn(w.PERMISSION_HINT, proc.stdout)
+
+    @skip_sigint
+    def test_a_second_wizard_logs_an_exception_once(self):
+        proc = self.run_wizard(
+            """\
+            first = w.Wizard("First", 1)
+            first.finish(ok=False)
+            second = w.Wizard("Second", 1)
+            raise ValueError("boom")
+            """,
+            "--record",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        last = self.runs()[-1]
+        got = [e["event"] for e in self.events(last)]
+        self.assertEqual(got.count("exception"), 1, got)
+
+    def test_unreadable_recordings_path_does_not_stop_wizards(self):
+        self.rec.write_text("not a directory")
+        with mock.patch.object(w, "RECORDINGS", self.rec):
+            w.Wizard("Demo", 1)  # raised NotADirectoryError before
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra rights on Windows")
+    def test_prune_leaves_symlink_targets_alone(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        stamp = time.time() - 30 * 86400
+        os.utime(outside, (stamp, stamp))
+        self.rec.mkdir()
+        (self.rec / "link").symlink_to(outside, target_is_directory=True)
+        with mock.patch.object(w, "RECORDINGS", self.rec):
+            w.Wizard("Demo", 1)
+        self.assertEqual((outside / "keep.txt").read_text(), "keep")
+
+    def test_old_kept_runs_are_pruned_at_start(self):
+        with mock.patch.object(w, "RECORDINGS", self.rec):
+            now = time.time()
+            for name, days in (("old", 15), ("recent", 13)):
+                (self.rec / name).mkdir(parents=True)
+                (self.rec / name / "steps.jsonl").write_text("{}\n")
+                stamp = now - days * 86400
+                os.utime(self.rec / name, (stamp, stamp))
+            w.Wizard("Demo", 1)
+        self.assertEqual([p.name for p in self.runs()], ["recent"])
+
+    def test_missing_permission_warns_once_and_continues(self):
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            with CliRunner().isolation(input="s3cret-value\\n"):
+                with w.private("sign in"):
+                    pass
+                w.ask_secret("Key")
+            print("continued")
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+            """,
+            "--record",
+            cmd=NO_PERMISSION,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.count("System Settings"), 1, proc.stdout)
+        self.assertIn("continued", proc.stdout)
+        [run] = self.runs()
+        self.assertEqual([p.name for p in run.iterdir()], ["steps.jsonl"])
 
 
 if __name__ == "__main__":

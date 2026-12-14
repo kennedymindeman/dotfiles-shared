@@ -41,8 +41,9 @@ wiz.banner()
 
 wiz.stage("Create the key")
 w.show_url(URL)
-w.step("Click New key, then copy it.")
-w.pause("Copied? Press Enter")
+with w.private("sign-in and new key on screen"):  # off the --record video
+    w.step("Sign in, click New key, then copy it.")
+    w.pause("Copied? Press Enter")
 
 wiz.stage("Save the key")
 region = w.select("Which region is the key for?", ["us", "eu"])
@@ -57,4 +58,11 @@ if not w.confirm("Revoked the old key?"):
 wiz.finish(ok=not wiz.todo)
 ```
 
-Other helpers: `w.ask` (visible input, Enter keeps the current value), `w.select` (arrow-key list, returns the chosen value), `w.status` (spinner around a command the wizard runs), `w.say`, `w.note`, `w.warn`, `w.ok`, `w.die`, and `w.write_secret_file` for key files. Never prompt inside `w.status`: the spinner redraws over the prompt. Close the `with` block first, then ask.
+Other helpers: `w.ask` (visible input, Enter keeps the current value; `private=True` keeps the answer out of a recording's log), `w.select` (arrow-key list, returns the chosen value), `w.status` (spinner around a command the wizard runs), `w.say`, `w.note`, `w.warn`, `w.ok`, `w.die`, and `w.write_secret_file` for key files. Never prompt inside `w.status`: the spinner redraws over the prompt. Close the `with` block first, then ask.
+
+## Recording
+
+Running any wizard with `--record` records the whole screen (macOS `screencapture`, no sound) plus a step log, with no wizard code needed. Importing `wizardlib` removes the flag from `sys.argv`, so argument parsing that runs after the import, click or argparse, never sees it. Runs go to `~/.local/state/wizard-recordings/<wizard>-<time>/` (directory mode 700, files 600) as `000.mov`, `001.mov`, ... and `steps.jsonl`. A clean `finish(ok=True)` with no todo deletes the run; a run that ends with todos, `die`, Ctrl-C, SIGTERM, or an exception is kept, and the recorder stops even if the wizard is killed, and kept runs older than 14 days are deleted at the next wizard start.
+
+- Wrap every sign-in, MFA step, and screen that shows a key, recovery code, or token in `with w.private("reason"):`. The video stops for the block and a new segment starts after it, even when the block raises. Prompts inside it are logged without their answers. `w.ask_secret` does this on its own, and its value is never logged.
+- An agent reading a kept run checks `steps.jsonl` first. Each line names its `segment` and `offset` in seconds; extract only the frames near the reported moment, e.g. `ffmpeg -ss <offset> -i <segment> -frames:v 1 frame.png`. Never send frames or the video anywhere outside the machine.
