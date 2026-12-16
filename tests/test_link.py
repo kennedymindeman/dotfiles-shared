@@ -1081,6 +1081,21 @@ class LinkTests(unittest.TestCase):
         self.assertTrue(hooks[0].exists())
         self.assertFalse(hooks[1].exists())
 
+    def test_hook_runs_the_overlay_entry_script_when_it_has_one(self):
+        self.checkout()
+        for checkout in (self.repo, self.overlay):
+            self.git("init", "-q", cwd=checkout)
+        self.write(self.overlay / "link.sh", "#!/bin/sh\n")
+        result = self.link("--profile", "home", "--overlay", str(self.overlay))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry = shlex.quote(str(self.overlay.resolve() / "link.sh"))
+        for path in (self.repo, self.overlay):
+            hook = (path / ".git/hooks/post-merge").read_text()
+            self.assertIn(f"\nsh {entry} || echo", hook)
+            self.assertIn(f"then run: sh {self.overlay.resolve() / 'link.sh'}", hook)
+            self.assertNotIn(str(self.repo.resolve() / "link.sh"), hook)
+            self.assertTrue(hook.endswith("exit 0\n"))
+
     def test_hook_never_replaces_a_hook_it_did_not_write(self):
         self.checkout()
         self.git("init", "-q")

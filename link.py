@@ -652,9 +652,12 @@ def relink_hooks(repo, overlay, platform, recorded):
     """Return the post-merge hooks to install, keyed by path.
 
     The overlay gets the hook too, since it may hold this checkout as a
-    submodule. The hook always exits 0 so a pull never fails.
+    submodule. It runs the overlay's own entry script when there is one, so
+    the overlay's extra steps rerun too. The hook always exits 0 so a pull
+    never fails.
     """
-    script = repo / ("link.ps1" if platform == "windows" else "link.sh")
+    name = "link.ps1" if platform == "windows" else "link.sh"
+    script = overlay / name if overlay and (overlay / name).is_file() else repo / name
     command = ("pwsh -NoProfile -File " if platform == "windows" else "sh ") + (
         shlex.quote(str(script).replace(chr(92), "/"))
     )
