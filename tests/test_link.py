@@ -664,6 +664,23 @@ class LinkTests(unittest.TestCase):
         denied = settings["sandbox"]["userPolicy"]["filesystem"]["deniedPaths"]
         self.assertIn(str(self.home / ".config/example"), denied)
 
+    def test_copilot_sandbox_stays_on_without_an_overlay_switch(self):
+        self.apply("home", self.overlay)
+        settings = json.loads((self.home / ".copilot/settings.json").read_text())
+        self.assertIs(settings["sandbox"]["enabled"], True)
+
+    def test_overlay_can_turn_the_copilot_sandbox_off(self):
+        self.write(self.overlay / "copilot/sandbox.json", '{"enabled": false}')
+        self.apply("home", self.overlay)
+        settings = json.loads((self.home / ".copilot/settings.json").read_text())
+        self.assertIs(settings["sandbox"]["enabled"], False)
+
+    def test_invalid_overlay_sandbox_file_fails_before_writes(self):
+        self.write(self.overlay / "copilot/sandbox.json", '{"enabled": "no"}')
+        with self.assertRaisesRegex(TypeError, "sandbox.json enabled must be"):
+            self.apply("home", self.overlay)
+        self.assertEqual(self.snapshot(), {})
+
     def test_invalid_overlay_sensitive_file_fails_before_writes(self):
         self.write(self.overlay / "copilot/sensitive.json", '{"env": "EXAMPLE_TOKEN"}')
         with self.assertRaisesRegex(ValueError, "sensitive.json env must be"):

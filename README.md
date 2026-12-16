@@ -248,6 +248,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 | `powershell/profile.<profile>.ps1` | Sourced after shared PowerShell setup on Windows |
 | `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, arrays of tables such as `[[keys.command]]` append and an entry with the same `key` replaces the shared one, other values replace), e.g. `terminal.default_shell`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
 | `copilot/subagents.json` | Merged subagent fields; unchanged owned fields removed when no longer configured |
+| `copilot/sandbox.json` | `{"enabled": false}` turns the Copilot sandbox off in `~/.copilot/settings.json`; without the file it stays on. A value other than `true` or `false` fails linking. The work launcher's managed policy check still applies |
 | `copilot/sensitive.json` | Extra secrets for Copilot, e.g. `{"env": ["EXAMPLE_TOKEN"], "paths": [".config/example"]}`; `env` names join `--secret-env-vars`, home-relative `/`-separated `paths` join the sandbox deny list and launch refusal; invalid files fail linking and refuse launch |
 
 Shell blocks set `DOTFILES_ENV` and `DOTFILES_PRIVATE_DIR` to the selected profile
