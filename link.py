@@ -478,6 +478,15 @@ def configured_files(repo, platform, profile="shared"):
     return result
 
 
+def copilot_sandbox_enabled(overlay):
+    """Return the overlay's Copilot sandbox switch; on unless it says false."""
+    path = overlay / "copilot/sandbox.json" if overlay else None
+    enabled = read_json(path, {}).get("enabled", True) if path else True
+    if not isinstance(enabled, bool):
+        raise TypeError(f"{path} enabled must be true or false")
+    return enabled
+
+
 def overlay_rules(overlay, name):
     """Return an optional overlay rules file, prefixed with a blank line."""
     path = overlay / "agents" / name if overlay else None
@@ -882,6 +891,7 @@ def plan(
         str(home),
         "windows" if platform == "windows" else "unix",
         copilot_home=str(installer.copilot_home),
+        sandbox_enabled=copilot_sandbox_enabled(overlay),
         sensitive_paths=(
             module.load_sensitive(overlay / "copilot/sensitive.json")["paths"]
             if overlay
