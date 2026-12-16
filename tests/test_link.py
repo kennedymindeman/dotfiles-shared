@@ -1085,15 +1085,19 @@ class LinkTests(unittest.TestCase):
         self.checkout()
         for checkout in (self.repo, self.overlay):
             self.git("init", "-q", cwd=checkout)
-        self.write(self.overlay / "link.sh", "#!/bin/sh\n")
+        name = "link.ps1" if os.name == "nt" else "link.sh"
+        runner = "pwsh -NoProfile -File " if os.name == "nt" else "sh "
+        self.write(self.overlay / name, "\n")
         result = self.link("--profile", "home", "--overlay", str(self.overlay))
         self.assertEqual(result.returncode, 0, result.stderr)
-        entry = shlex.quote(str(self.overlay.resolve() / "link.sh"))
+        entry, shared = (
+            (path.resolve() / name).as_posix() for path in (self.overlay, self.repo)
+        )
         for path in (self.repo, self.overlay):
             hook = (path / ".git/hooks/post-merge").read_text()
-            self.assertIn(f"\nsh {entry} || echo", hook)
-            self.assertIn(f"then run: sh {self.overlay.resolve() / 'link.sh'}", hook)
-            self.assertNotIn(str(self.repo.resolve() / "link.sh"), hook)
+            self.assertIn(f"\n{runner}{shlex.quote(entry)} || echo", hook)
+            self.assertIn(f"then run: {runner}{shlex.quote(entry)}", hook)
+            self.assertNotIn(shared, hook)
             self.assertTrue(hook.endswith("exit 0\n"))
 
     def test_hook_never_replaces_a_hook_it_did_not_write(self):
