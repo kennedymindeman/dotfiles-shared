@@ -112,8 +112,11 @@ validate ACLs. Package tests and mocked launcher tests do not prove OS containme
 Check `/sandbox status` and `/sandbox policy` in the installed CLI to inspect
 the effective policy on that machine.
 
-Copilot uses manual approvals, disables its built-in MCP servers in the launcher,
-and restricts sensitive paths. Outbound internet remains allowed.
+Copilot uses assisted approvals: a model approves requests it judges safe and
+prompts for the rest. MCP servers run outside the sandbox so they can reach their
+credentials and local services. The launcher disables Copilot's built-in MCP
+servers, and the sandbox restricts sensitive paths. Outbound internet remains
+allowed.
 
 ## Install agent skills
 
