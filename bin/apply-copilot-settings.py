@@ -84,7 +84,7 @@ def build_settings(
     subagents,
     home,
     platform,
-    sandbox_enabled=True,
+    sandbox_enabled=False,
     copilot_home=None,
     sensitive_paths=(),
 ):
@@ -253,7 +253,7 @@ def apply_settings(
     subagents_path,
     home,
     platform,
-    sandbox_enabled=True,
+    sandbox_enabled=False,
     copilot_home=None,
     sensitive_path=None,
 ):
@@ -282,7 +282,7 @@ def main(argv=None):
     parser.add_argument(
         "--sandbox-enabled",
         choices=("true", "false"),
-        default="true",
+        default="false",
     )
     args = parser.parse_args(argv)
     try:

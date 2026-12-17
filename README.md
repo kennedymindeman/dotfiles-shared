@@ -113,10 +113,11 @@ Check `/sandbox status` and `/sandbox policy` in the installed CLI to inspect
 the effective policy on that machine.
 
 Copilot uses assisted approvals: a model approves requests it judges safe and
-prompts for the rest. MCP servers run outside the sandbox so they can reach their
-credentials and local services. The launcher disables Copilot's built-in MCP
-servers, and the sandbox restricts sensitive paths. Outbound internet remains
-allowed.
+prompts for the rest. The user-level sandbox is off unless the overlay's
+`copilot/sandbox.json` turns it on; a managed policy can still require it. When
+it is on, it restricts sensitive paths, and MCP servers run outside it so they
+can reach their credentials and local services. The launcher disables Copilot's
+built-in MCP servers.
 
 ## Install agent skills
 
@@ -251,7 +252,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 | `powershell/profile.<profile>.ps1` | Sourced after shared PowerShell setup on Windows |
 | `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, arrays of tables such as `[[keys.command]]` append and an entry with the same `key` replaces the shared one, other values replace), e.g. `terminal.default_shell`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
 | `copilot/subagents.json` | Merged subagent fields; unchanged owned fields removed when no longer configured |
-| `copilot/sandbox.json` | `{"enabled": false}` turns the Copilot sandbox off in `~/.copilot/settings.json`; without the file it stays on. A value other than `true` or `false` fails linking. The work launcher's managed policy check still applies |
+| `copilot/sandbox.json` | `{"enabled": true}` turns the Copilot sandbox on in `~/.copilot/settings.json`; without the file it stays off. A value other than `true` or `false` fails linking. The work launcher's managed policy check still applies |
 | `copilot/sensitive.json` | Extra secrets for Copilot, e.g. `{"env": ["EXAMPLE_TOKEN"], "paths": [".config/example"]}`; `env` names join `--secret-env-vars`, home-relative `/`-separated `paths` join the sandbox deny list and launch refusal; invalid files fail linking and refuse launch |
 
 Shell blocks set `DOTFILES_ENV` and `DOTFILES_PRIVATE_DIR` to the selected profile

@@ -180,7 +180,7 @@ class LinkTests(unittest.TestCase):
             self.assertIn("# existing shell", (self.home / ".zshrc").read_text())
         settings = json.loads((self.home / ".copilot/settings.json").read_text())
         self.assertEqual(settings["custom"], 123)
-        self.assertTrue(settings["sandbox"]["enabled"])
+        self.assertFalse(settings["sandbox"]["enabled"])
         self.assertTrue(settings["footer"]["showUsername"])
         before = self.snapshot()
         self.apply()
@@ -640,7 +640,7 @@ class LinkTests(unittest.TestCase):
                 self.assertNotIn("Personal automation", str(content), path)
                 self.assertNotIn("personal-model", str(content), path)
         settings = json.loads((self.home / ".copilot/settings.json").read_text())
-        self.assertTrue(settings["sandbox"]["enabled"])
+        self.assertFalse(settings["sandbox"]["enabled"])
         self.assertEqual((self.home / ".dotfiles-env").read_text(), "work\n")
         self.apply("home", self.overlay)
         self.assertFalse((self.home / ".config/work.txt").exists())
@@ -664,16 +664,16 @@ class LinkTests(unittest.TestCase):
         denied = settings["sandbox"]["userPolicy"]["filesystem"]["deniedPaths"]
         self.assertIn(str(self.home / ".config/example"), denied)
 
-    def test_copilot_sandbox_stays_on_without_an_overlay_switch(self):
-        self.apply("home", self.overlay)
-        settings = json.loads((self.home / ".copilot/settings.json").read_text())
-        self.assertIs(settings["sandbox"]["enabled"], True)
-
-    def test_overlay_can_turn_the_copilot_sandbox_off(self):
-        self.write(self.overlay / "copilot/sandbox.json", '{"enabled": false}')
+    def test_copilot_sandbox_stays_off_without_an_overlay_switch(self):
         self.apply("home", self.overlay)
         settings = json.loads((self.home / ".copilot/settings.json").read_text())
         self.assertIs(settings["sandbox"]["enabled"], False)
+
+    def test_overlay_can_turn_the_copilot_sandbox_on(self):
+        self.write(self.overlay / "copilot/sandbox.json", '{"enabled": true}')
+        self.apply("home", self.overlay)
+        settings = json.loads((self.home / ".copilot/settings.json").read_text())
+        self.assertIs(settings["sandbox"]["enabled"], True)
 
     def test_invalid_overlay_sandbox_file_fails_before_writes(self):
         self.write(self.overlay / "copilot/sandbox.json", '{"enabled": "no"}')

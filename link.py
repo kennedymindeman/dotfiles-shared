@@ -479,9 +479,9 @@ def configured_files(repo, platform, profile="shared"):
 
 
 def copilot_sandbox_enabled(overlay):
-    """Return the overlay's Copilot sandbox switch; on unless it says false."""
+    """Return the overlay's Copilot sandbox switch; off unless it says true."""
     path = overlay / "copilot/sandbox.json" if overlay else None
-    enabled = read_json(path, {}).get("enabled", True) if path else True
+    enabled = read_json(path, {}).get("enabled", False) if path else False
     if not isinstance(enabled, bool):
         raise TypeError(f"{path} enabled must be true or false")
     return enabled
