@@ -32,7 +32,7 @@ class CopilotSettingsTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def apply(self, platform, home, sandbox_enabled=True, copilot_home=None):
+    def apply(self, platform, home, sandbox_enabled=False, copilot_home=None):
         options = {"copilot_home": copilot_home} if copilot_home else {}
         settings_module.apply_settings(
             self.settings,
@@ -76,7 +76,7 @@ class CopilotSettingsTests(unittest.TestCase):
         )
         self.assertEqual(result["defaultPermissionMode"], "assisted")
         self.assertTrue(result["experimental"])
-        self.assertTrue(result["sandbox"]["enabled"])
+        self.assertFalse(result["sandbox"]["enabled"])
         self.assertFalse(result["sandbox"]["sandboxMcpServers"])
         self.assertFalse(result["sandbox"]["allowBypass"])
         self.assertFalse(result["sandbox"]["allowDevToolAccess"])
