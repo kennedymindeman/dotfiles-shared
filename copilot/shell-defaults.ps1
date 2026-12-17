@@ -1,5 +1,3 @@
-. "$PSScriptRoot/../powershell/find-python.ps1"
-
 $CopilotDeniedTools = @(
     'shell(bw)'
     'shell(rbw)'

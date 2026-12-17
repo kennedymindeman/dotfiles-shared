@@ -4,7 +4,6 @@ set -eu
 export DOTFILES_ENV=home
 unset COPILOT_HOME DOTFILES_PRIVATE_DIR
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-shell=$(command -v sh)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/test-copilot-shell-defaults.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
