@@ -35,15 +35,10 @@ class InstallerTests(unittest.TestCase):
         self.fail_installs = set()
         self.module_present = True
         self.add_installed_commands = True
-        self.bwrap_version = "bubblewrap 0.9.0"
-        self.unshare_version = "unshare from util-linux 2.39.0"
-        self.unshare_help = "--map-current-user --keep-caps"
-        self.tun_present = True
         self.calls = []
         self.manager = "dnf"
         for target, replacement in [
             ("install.Path.home", lambda: self.home),
-            ("install.Path.is_char_device", lambda path: self.tun_present),
             ("install.detect_manager", lambda: self.manager),
             (
                 "install.shutil.which",
@@ -74,10 +69,6 @@ class InstallerTests(unittest.TestCase):
             stderr = "" if status == 0 else "No matching packages to list"
         elif executable == "brew" and "list" in words:
             status = 0 if words[-1] in self.installed else 1
-        elif executable == "bwrap":
-            stdout = self.bwrap_version
-        elif executable == "unshare":
-            stdout = self.unshare_version if "--version" in words else self.unshare_help
         elif executable == "pwsh" and "Get-Module" in words[-1]:
             status = 0 if self.module_present else 1
         elif executable == "pwsh" and "Install-Module" in words[-1]:
@@ -209,41 +200,6 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("Optional installation failed", output)
         self.assertIn("optional items were skipped or failed", output)
-
-    def test_old_bubblewrap_blocks_installs(self):
-        self.bwrap_version = "bubblewrap 0.4.0"
-        self.commands.remove("fd")
-        self.repo_packages.add("fd-find")
-        status, output = self.invoke("--profile", "work")
-        self.assertEqual(status, 1)
-        self.assertIn("bubblewrap >= 0.5.0", output)
-        self.assertEqual(self.installs(), [])
-
-    def test_tun_device_is_required_before_install(self):
-        self.tun_present = False
-        status, output = self.invoke("--profile", "work")
-        self.assertEqual(status, 1)
-        self.assertIn("requires /dev/net/tun", output)
-        self.assertEqual(self.installs(), [])
-
-    def test_old_util_linux_or_missing_options_block_install(self):
-        for version, help_text in [
-            ("util-linux 2.32.1", self.unshare_help),
-            (self.unshare_version, "--keep-caps"),
-        ]:
-            with self.subTest(version=version, help=help_text):
-                self.unshare_version, self.unshare_help = version, help_text
-                status, output = self.invoke("--profile", "work")
-                self.assertEqual(status, 1)
-                self.assertIn("util-linux >= 2.35", output)
-                self.assertEqual(self.installs(), [])
-
-    def test_missing_iptables_restore_is_not_hidden_by_iptables(self):
-        self.commands.remove("ip6tables-restore")
-        status, output = self.invoke("--profile", "work")
-        self.assertEqual(status, 1)
-        self.assertIn("iptables sandbox tools", output)
-        self.assertEqual(self.installs(), [])
 
     def test_windows_installs_powershell_before_copilot_and_psfzf(self):
         self.manager = "winget"

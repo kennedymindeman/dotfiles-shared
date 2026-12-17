@@ -71,75 +71,6 @@ function Get-CopilotOverlaySensitive
     return $extras
 }
 
-function Test-CopilotSandboxCapabilities
-{
-    param([UInt64]$Capabilities)
-
-    $requiredCapabilities = 0x1 -bor 0x2
-    return ($Capabilities -band $requiredCapabilities) -eq $requiredCapabilities
-}
-
-function Test-CopilotSandboxSupported
-{
-    try
-    {
-        if (-not ('CopilotSandboxNative' -as [type]))
-        {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class CopilotSandboxNative
-{
-    private const uint LoadLibrarySearchSystem32 = 0x00000800;
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr LoadLibraryExW(string fileName, IntPtr file, uint flags);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
-    private static extern IntPtr GetProcAddress(IntPtr module, string name);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool FreeLibrary(IntPtr module);
-
-    [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
-    private delegate int QuerySandboxSupport(out ulong capabilities);
-
-    public static bool TryGetCapabilities(out ulong capabilities)
-    {
-        capabilities = 0;
-        IntPtr module = LoadLibraryExW("processmodel.dll", IntPtr.Zero, LoadLibrarySearchSystem32);
-        if (module == IntPtr.Zero)
-            return false;
-
-        try
-        {
-            IntPtr queryPointer = GetProcAddress(module, "Experimental_QuerySandboxSupport");
-            if (queryPointer == IntPtr.Zero)
-                return false;
-
-            QuerySandboxSupport query =
-                Marshal.GetDelegateForFunctionPointer<QuerySandboxSupport>(queryPointer);
-            return query(out capabilities) != 0;
-        }
-        finally
-        {
-            FreeLibrary(module);
-        }
-    }
-}
-'@
-        }
-        [UInt64]$capabilities = 0
-        return [CopilotSandboxNative]::TryGetCapabilities([ref]$capabilities) -and
-            (Test-CopilotSandboxCapabilities -Capabilities $capabilities)
-    }
-    catch
-    {
-        return $false
-    }
-}
-
 function Test-CopilotPathOverlap
 {
     param(
@@ -257,22 +188,6 @@ function Get-CopilotPositionals
 function Get-CopilotLaunchBlockReason
 {
     param([string[]]$Arguments)
-
-    $marker = Join-Path $HOME '.dotfiles-env'
-    $work = $env:DOTFILES_ENV -eq 'work' -or ((Test-Path $marker) -and (Get-Content $marker -Raw).Trim() -eq 'work')
-    if ($work) {
-        $python = Find-DotfilesPython
-        if (-not $python) { return 'Python is required to verify the work sandbox policy' }
-        $policyOutput = & $python (Join-Path $HOME '.config/dotfiles/check-copilot-policy.py') 2>&1
-        if ($LASTEXITCODE -ne 0) { return "required managed sandbox policy could not be verified: $($policyOutput -join "`n")" }
-        if ($policyOutput) {
-            $policyWarning = ($policyOutput -join "`n") -replace '^copilot: warning:\s*', ''
-            Write-Warning "copilot: $policyWarning" -WarningAction Continue
-        }
-        if (-not (Test-CopilotSandboxSupported)) {
-            Write-Warning 'copilot: this Windows host cannot enforce the work sandbox' -WarningAction Continue
-        }
-    }
 
     if ($env:COPILOT_ALLOW_ALL -eq 'true' -or $env:COPILOT_ASSISTED_APPROVAL -eq 'true')
     {

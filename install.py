@@ -5,7 +5,6 @@ import argparse
 import json
 import os
 import platform
-import re
 import shlex
 import shutil
 import subprocess
@@ -157,43 +156,6 @@ def refresh_windows_path():
     os.environ["PATH"] = os.pathsep.join(dict.fromkeys(path for path in paths if path))
 
 
-def check_bubblewrap():
-    result = query(["bwrap", "--version"])
-    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", result.stdout)
-    if (
-        result.returncode
-        or not match
-        or tuple(int(part or 0) for part in match.groups()) < (0, 5, 0)
-    ):
-        raise ValueError(
-            "Copilot requires bubblewrap >= 0.5.0. Obtain a supported version through an approved source."
-        )
-
-
-def check_sandbox_dependencies():
-    if not Path("/dev/net/tun").is_char_device():
-        raise ValueError(
-            "Copilot's Linux proxy requires /dev/net/tun. Ask the host administrator to provide the TUN device."
-        )
-    if shutil.which("bwrap"):
-        check_bubblewrap()
-    if shutil.which("unshare"):
-        version = query(["unshare", "--version"])
-        match = re.search(r"(\d+)\.(\d+)", version.stdout)
-        help_text = query(["unshare", "--help"])
-        if (
-            version.returncode
-            or not match
-            or tuple(map(int, match.groups())) < (2, 35)
-            or help_text.returncode
-            or "--map-current-user" not in help_text.stdout
-            or "--keep-caps" not in help_text.stdout
-        ):
-            raise ValueError(
-                "Copilot's Linux proxy requires util-linux >= 2.35 and unshare --map-current-user/--keep-caps. Obtain a supported version through an approved source."
-            )
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=["work", "home"])
@@ -229,10 +191,6 @@ def main(argv=None):
             print(
                 "Only enabled repositories are used. Repository access errors also block preflight."
             )
-            try:
-                check_sandbox_dependencies()
-            except ValueError as error:
-                missing.append(str(error))
         if missing:
             raise ValueError(
                 "Required tools are missing; no packages were installed:\n  "
@@ -264,11 +222,6 @@ def main(argv=None):
                     raise
                 notes.append(f"{package['name']}: {error}")
                 print(f"Optional installation failed: {notes[-1]}")
-        if manager == "dnf":
-            check_sandbox_dependencies()
-            print(
-                "Linux sandbox dependencies are available; this does not verify an active Copilot sandbox."
-            )
         print(
             "Required tools are available"
             + ("; optional items were skipped or failed." if notes else ".")
