@@ -24,10 +24,6 @@
     {"name": "ShellCheck", "command": "shellcheck", "optional": true, "brew": "shellcheck", "dnf": "ShellCheck", "winget": "koalaman.shellcheck", "source": "https://github.com/koalaman/shellcheck#installing"},
     {"name": "tmux", "command": "tmux", "platforms": ["brew", "dnf"], "brew": "tmux", "dnf": "tmux", "source": "https://github.com/tmux/tmux/wiki/Installing", "unsupported": "Native Windows is unsupported; use tmux on a separately configured WSL or remote Linux host."},
     {"name": "zsh", "command": "zsh", "platforms": ["brew", "dnf"], "brew": "zsh", "dnf": "zsh", "source": "https://www.zsh.org/"},
-    {"name": "bubblewrap", "command": "bwrap", "platforms": ["dnf"], "dnf": "bubblewrap", "source": "https://docs.github.com/en/copilot/concepts/about-cloud-and-local-sandboxes"},
-    {"name": "slirp4netns", "command": "slirp4netns", "platforms": ["dnf"], "dnf": "slirp4netns", "source": "https://docs.github.com/en/copilot/concepts/about-cloud-and-local-sandboxes"},
-    {"name": "util-linux sandbox tools", "commands": ["unshare", "nsenter"], "platforms": ["dnf"], "dnf": "util-linux", "source": "https://docs.github.com/en/copilot/concepts/about-cloud-and-local-sandboxes"},
-    {"name": "iptables sandbox tools", "commands": ["iptables", "ip6tables", "iptables-restore", "ip6tables-restore"], "platforms": ["dnf"], "dnf": "iptables-nft", "source": "https://docs.github.com/en/copilot/concepts/about-cloud-and-local-sandboxes"},
     {"name": "PSFzf", "module": "PSFzf", "platforms": ["winget"], "source": "https://github.com/kelleyma49/PSFzf"}
   ],
   "home": [

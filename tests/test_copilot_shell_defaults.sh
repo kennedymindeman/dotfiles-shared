@@ -4,7 +4,6 @@ set -eu
 export DOTFILES_ENV=home
 unset COPILOT_HOME DOTFILES_PRIVATE_DIR
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-shell=$(command -v sh)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/test-copilot-shell-defaults.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
@@ -18,31 +17,11 @@ mkdir -p \
   "$tmp/managed-copilot/project" \
   "$tmp/bin"
 ln -s "$tmp/actual-aws" "$tmp/home/.aws" 2>/dev/null || true
-touch "$tmp/tun"
-export COPILOT_SANDBOX_TUN_DEVICE="$tmp/tun"
 cat > "$tmp/bin/copilot" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$@"
 EOF
 chmod +x "$tmp/bin/copilot"
-cat > "$tmp/bin/bwrap" <<'EOF'
-#!/bin/sh
-echo "bubblewrap 0.5.0"
-EOF
-chmod +x "$tmp/bin/bwrap"
-cat > "$tmp/bin/uname" <<'EOF'
-#!/bin/sh
-echo "Linux"
-EOF
-chmod +x "$tmp/bin/uname"
-for command in slirp4netns unshare nsenter iptables ip6tables iptables-restore ip6tables-restore
-do
-  cat >"$tmp/bin/$command" <<'EOF'
-#!/bin/sh
-echo "--map-current-user --keep-caps"
-EOF
-  chmod +x "$tmp/bin/$command"
-done
 
 output=$(
   cd "$tmp/home/projects/demo"
@@ -303,26 +282,6 @@ do
   fi
 done
 
-mkdir -p "$tmp/missing-bin"
-cat >"$tmp/missing-bin/slirp4netns" <<'EOF'
-#!/bin/sh
-exit 1
-EOF
-chmod +x "$tmp/missing-bin/slirp4netns"
-if ! (
-  cd "$tmp/home/projects/demo"
-  HOME="$tmp/home" PATH="$tmp/missing-bin:$tmp/bin:$PATH" "$shell" -c \
-    '. "$1/copilot/shell-defaults.sh"; copilot --version' sh "$repo"
-) >"$tmp/prerequisite-output" 2>&1; then
-  echo "FAIL: unavailable Linux sandbox blocked launch" >&2
-  exit 1
-fi
-grep -q 'slirp4netns is unusable' "$tmp/prerequisite-output" || {
-  cat "$tmp/prerequisite-output" >&2
-  exit 1
-}
-grep -Fxq -- '--experimental' "$tmp/prerequisite-output"
-
 if (
   cd /
   HOME="$tmp/home" PATH="$tmp/bin:$PATH" sh -c \
@@ -332,95 +291,5 @@ if (
   exit 1
 fi
 grep -q 'workspace contains the home directory' "$tmp/root-output"
-
-mkdir -p "$tmp/old-bin"
-cat > "$tmp/old-bin/bwrap" <<'EOF'
-#!/bin/sh
-echo "bubblewrap 0.4.0"
-EOF
-chmod +x "$tmp/old-bin/bwrap"
-if ! (
-  cd "$tmp/home/projects/demo"
-  HOME="$tmp/home" PATH="$tmp/old-bin:$tmp/bin:$PATH" sh -c \
-    '. "$1/copilot/shell-defaults.sh"; copilot --version' sh "$repo"
-) >"$tmp/sandbox-output" 2>&1; then
-  echo "FAIL: unsupported bubblewrap version blocked launch" >&2
-  exit 1
-fi
-grep -q 'bwrap 0.5.0 or newer is missing, failed, or reported an unusable version' "$tmp/sandbox-output"
-grep -Fxq -- '--experimental' "$tmp/sandbox-output"
-
-cat > "$tmp/old-bin/bwrap" <<'EOF'
-#!/bin/sh
-echo "unknown"
-EOF
-if ! (
-  cd "$tmp/home/projects/demo"
-  HOME="$tmp/home" PATH="$tmp/old-bin:$tmp/bin:$PATH" sh -c \
-    '. "$1/copilot/shell-defaults.sh"; copilot --version' sh "$repo"
-) >"$tmp/sandbox-output" 2>&1; then
-  echo "FAIL: unparsable bubblewrap version blocked launch" >&2
-  exit 1
-fi
-grep -q 'bwrap 0.5.0 or newer is missing, failed, or reported an unusable version' "$tmp/sandbox-output"
-grep -Fxq -- '--experimental' "$tmp/sandbox-output"
-
-cat > "$tmp/old-bin/bwrap" <<'EOF'
-#!/bin/sh
-echo "bubblewrap 0.5.0"
-exit 1
-EOF
-if ! (
-  cd "$tmp/home/projects/demo"
-  HOME="$tmp/home" PATH="$tmp/old-bin:$tmp/bin:$PATH" sh -c \
-    '. "$1/copilot/shell-defaults.sh"; copilot --version' sh "$repo"
-) >"$tmp/sandbox-output" 2>&1; then
-  echo "FAIL: failed bubblewrap probe blocked launch" >&2
-  exit 1
-fi
-grep -q 'bwrap 0.5.0 or newer is missing, failed, or reported an unusable version' "$tmp/sandbox-output"
-grep -Fxq -- '--experimental' "$tmp/sandbox-output"
-
-cat > "$tmp/old-bin/bwrap" <<'EOF'
-#!/bin/sh
-echo "bubblewrap 0.5.0"
-EOF
-cat > "$tmp/old-bin/unshare" <<'EOF'
-#!/bin/sh
-echo "--map-current-user --keep-caps"
-exit 1
-EOF
-chmod +x "$tmp/old-bin/unshare"
-if ! (
-  cd "$tmp/home/projects/demo"
-  HOME="$tmp/home" PATH="$tmp/old-bin:$tmp/bin:$PATH" sh -c \
-    '. "$1/copilot/shell-defaults.sh"; copilot --version' sh "$repo"
-) >"$tmp/sandbox-output" 2>&1; then
-  echo "FAIL: failed unshare probe blocked launch" >&2
-  exit 1
-fi
-grep -q 'without compatible util-linux' "$tmp/sandbox-output"
-grep -Fxq -- '--experimental' "$tmp/sandbox-output"
-
-cat > "$tmp/bin/python3.14" <<'EOF'
-#!/bin/sh
-[ "$1" = -c ] && exit 0
-echo 'policy verification failed' >&2
-exit 1
-EOF
-chmod +x "$tmp/bin/python3.14"
-if (
-  cd "$tmp/home/projects/demo"
-  HOME="$tmp/home" DOTFILES_ENV=work PATH="$tmp/bin:$PATH" sh -c \
-    '. "$1/copilot/shell-defaults.sh"; copilot --version' sh "$repo"
-) >"$tmp/policy-output" 2>&1; then
-  echo "FAIL: work launch proceeded without mandatory policy" >&2
-  exit 1
-fi
-grep -q 'policy verification failed' "$tmp/policy-output"
-if grep -q -- '--experimental' "$tmp/policy-output"; then
-  echo "FAIL: Copilot launched after policy verification failed" >&2
-  exit 1
-fi
 
 echo "ok: Copilot shell defaults enforce the hardened launch policy"

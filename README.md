@@ -78,39 +78,7 @@ If the host sets `COPILOT_HOME`, the linker installs Copilot instructions and
 settings there. The shell launcher pins the inherited location and rejects later
 overrides.
 
-## Configure Copilot sandboxing
-
-The work launcher warns when a local mandatory sandbox policy is absent. If a
-policy file is present, the launcher refuses to start unless it passes
-validation. See
-[the policy example](copilot/managed-settings.example.json) and
-[GitHub's managed settings deployment instructions](https://docs.github.com/en/copilot/how-tos/administer-copilot/manage-for-enterprise/use-managed-settings/deploy-managed-settings).
-The file belongs at:
-
-| Platform | Managed policy file |
-| --- | --- |
-| Red Hat Linux | `/etc/github-copilot/managed-settings.json` |
-| Windows | `%ProgramFiles%\GitHubCopilot\managed-settings.json` |
-| macOS | `/Library/Application Support/GitHubCopilot/managed-settings.json` |
-
-The policy requires `sandbox.enabled: true`, `sandbox.failIfUnavailable: true`,
-and `sandbox.allowBypass: false`. These settings make Copilot block model and tool
-execution when it cannot enforce sandboxing. See [GitHub's sandbox policy reference](https://docs.github.com/en/copilot/reference/enterprise-administrators/enterprise-managed-settings#sandbox).
-The linker cannot install an administrator-owned policy.
-
-On Linux, the launcher also checks bubblewrap 0.5+, slirp4netns, compatible
-`unshare`/`nsenter`, iptables tools, and `/dev/net/tun`. An older RHEL release can
-lack the required util-linux capabilities. On Windows it checks the native
-sandbox capabilities. If a host fails these checks, the launcher warns and lets
-Copilot apply its configured sandbox behavior.
-
-The shell functions are convenience checks. Copilot and its managed policy enforce
-the security boundary. A missing local policy file does not prove that managed
-settings delivered through registry, MDM, or the server are absent. On Windows,
-a local policy file needs the appropriate ACLs; the Python check does not
-validate ACLs. Package tests and mocked launcher tests do not prove OS containment.
-Check `/sandbox status` and `/sandbox policy` in the installed CLI to inspect
-the effective policy on that machine.
+## Copilot permissions
 
 Copilot uses assisted approvals: a model approves requests it judges safe and
 prompts for the rest. The user-level sandbox is off unless the overlay's
@@ -234,10 +202,10 @@ Backups remain on the machine; restart shells, tmux, and agents after a change.
 
 The manifest maps destination paths relative to the user's home to source paths
 relative to the overlay. Groups are `files` for every platform, `unix` or `windows`,
-and optionally `darwin` or `linux`. Shared files, generated blocks, policy helpers,
+and optionally `darwin` or `linux`. Shared files, generated blocks,
 and ownership state cannot be replaced by manifest entries. Files use the same
 ownership checks and backups as shared configuration. The overlay is trusted code;
-review it before linking. It does not waive the Copilot launcher's policy checks.
+review it before linking.
 
 These optional files load after the shared configuration; `<profile>` is exactly
 `work` or `home`. Omit anything the environment does not need.
@@ -252,7 +220,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 | `powershell/profile.<profile>.ps1` | Sourced after shared PowerShell setup on Windows |
 | `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, arrays of tables such as `[[keys.command]]` append and an entry with the same `key` replaces the shared one, other values replace), e.g. `terminal.default_shell`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
 | `copilot/subagents.json` | Merged subagent fields; unchanged owned fields removed when no longer configured |
-| `copilot/sandbox.json` | `{"enabled": true}` turns the Copilot sandbox on in `~/.copilot/settings.json`; without the file it stays off. A value other than `true` or `false` fails linking. The work launcher's managed policy check still applies |
+| `copilot/sandbox.json` | `{"enabled": true}` turns the Copilot sandbox on in `~/.copilot/settings.json`; without the file it stays off. A value other than `true` or `false` fails linking. A managed policy can still require the sandbox |
 | `copilot/sensitive.json` | Extra secrets for Copilot, e.g. `{"env": ["EXAMPLE_TOKEN"], "paths": [".config/example"]}`; `env` names join `--secret-env-vars`, home-relative `/`-separated `paths` join the sandbox deny list and launch refusal; invalid files fail linking and refuse launch |
 
 Shell blocks set `DOTFILES_ENV` and `DOTFILES_PRIVATE_DIR` to the selected profile
