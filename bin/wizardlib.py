@@ -13,8 +13,9 @@ questionary. Prompts exit with one line when stdin is not a terminal; tests
 drive them by patching `_require_terminal` and feeding input through
 click.testing.CliRunner().isolation(input=...).
 
-Running any wizard with --record (macOS) records the screen in segments plus
-a JSON-lines step log under ~/.local/state/wizard-recordings/; see _Recorder.
+Running any wizard with --record (macOS) records the screen and the mic in
+segments plus a JSON-lines step log under ~/.local/state/wizard-recordings/,
+and transcribes a kept run's narration locally; see _Recorder.
 """
 
 from __future__ import annotations
@@ -89,13 +90,22 @@ else:
 
 RECORDINGS = Path.home() / ".local/state/wizard-recordings"
 KEEP_DAYS = 14
-SCREENCAPTURE = ["screencapture", "-v", "-x"]  # whole screen, no sound
+SCREENCAPTURE = ["screencapture", "-v", "-x"]  # whole screen, no UI sounds
+MIC = "-g"  # also records the default input device into the movie
 START_CHECK = 0.5  # seconds screencapture must stay up to count as started
 PERMISSION_HINT = (
     "screen recording didn't start; allow your terminal in System Settings > "
     "Privacy & Security > Screen & System Audio Recording, then re-run. "
     "Continuing without video."
 )
+MIC_HINT = (
+    "the mic didn't start; allow your terminal in System Settings > "
+    "Privacy & Security > Microphone and check an input device is connected, "
+    "then re-run. Continuing with video only."
+)
+WHISPER = ["whisper-cli"]
+WHISPER_MODELS = Path.home() / ".local/share/whisper-cpp"  # first ggml-*.bin wins
+AFCONVERT = ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]  # whisper's input
 # Runs screencapture as its child and stops it with SIGINT when its stdin
 # closes: when the wizard calls stop(), or when the wizard dies by any means,
 # SIGKILL included, since the kernel closes the pipe either way.
@@ -116,20 +126,66 @@ threading.Thread(target=watch, daemon=True).start()
 os._exit(rec.wait())  # skip teardown while the reader thread is blocked
 """
 
+# Runs detached once a kept run ends, so neither the finish screen nor the
+# shell prompt waits on whisper. transcript.jsonl appears in one rename, then a
+# "transcript" line in steps.jsonl says it is complete. A phrase's start comes
+# from DTW token timing: whisper's own segment start runs back over the
+# silence before it, seconds early.
+TRANSCRIBE = r"""
+import json, os, re, subprocess, sys, tempfile
+run, model = sys.argv[1], sys.argv[2]
+afconvert, whisper = json.loads(sys.argv[3]), json.loads(sys.argv[4])
+# ggml-small.en-q5_1.bin -> small.en; DTW needs the model's alignment heads.
+preset = re.sub(r"-(q\d_\d|tdrz)$", "", os.path.basename(model)[5:-4]).replace("-", ".")
+dtw = ["--dtw", preset, "-nfa"] if preset in (
+    "tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en",
+    "large.v1", "large.v2", "large.v3", "large.v3.turbo") else []
+lines, failed = [], []
+with tempfile.TemporaryDirectory(dir=run) as tmp:
+    wav, out = os.path.join(tmp, "audio.wav"), os.path.join(tmp, "out")
+    for seg in sys.argv[5:]:
+        try:
+            subprocess.run([*afconvert, os.path.join(run, seg), wav],
+                           check=True, capture_output=True)
+            subprocess.run([*whisper, "-m", model, "-f", wav, "-ojf", "-of", out, "-np", *dtw],
+                           check=True, capture_output=True)
+            with open(out + ".json", encoding="utf-8") as f:
+                phrases = json.load(f)["transcription"]
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+            failed.append(seg)
+            continue
+        for p in phrases:
+            text = p["text"].strip()
+            if not text or re.fullmatch(r"[\[(].*[\])]", text):  # [BLANK_AUDIO]
+                continue
+            starts = [t["t_dtw"] * 10 for t in p.get("tokens", [])
+                      if not t["text"].startswith("[_") and t.get("t_dtw", -1) >= 0]
+            offset = round((starts[0] if starts else p["offsets"]["from"]) / 1000, 2)
+            lines.append({"segment": seg, "offset": offset, "text": text})
+    done = os.path.join(tmp, "transcript.jsonl")
+    with os.fdopen(os.open(done, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(line) + "\n" for line in lines)
+    os.replace(done, os.path.join(run, "transcript.jsonl"))
+with open(os.path.join(run, "steps.jsonl"), "a", encoding="utf-8") as f:
+    f.write(json.dumps({"event": "transcript", "phrases": len(lines), "failed": failed}) + "\n")
+"""
+
 # Taken out of sys.argv on import, before a wizard's own argument parsing
 # (click, argparse) runs and rejects it; Wizard() starts the recording.
 _RECORD = "--record" in sys.argv[1:]
-if _RECORD:
-    sys.argv[1:] = [a for a in sys.argv[1:] if a != "--record"]
+_NO_MIC = "--no-mic" in sys.argv[1:]
+if _RECORD or _NO_MIC:
+    sys.argv[1:] = [a for a in sys.argv[1:] if a not in ("--record", "--no-mic")]
 
 
 class _Recorder:
     """One --record run: video segments 000.mov, 001.mov, ... and steps.jsonl.
 
     screencapture can't pause, so hiding the screen (ask_secret, w.private)
-    ends a segment and showing it again starts the next. Each log line names
-    its segment and the offset into it (null while hidden), so a frame can be
-    pulled with `ffmpeg -ss <offset> -i <segment>`."""
+    ends a segment, and with it the mic, and showing it again starts the next.
+    Each log line names its segment and the offset into it (null while
+    hidden), so a frame can be pulled with `ffmpeg -ss <offset> -i <segment>`.
+    A kept run's narration goes to transcript.jsonl, keyed the same way."""
 
     def __init__(self, title: str) -> None:
         RECORDINGS.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -149,18 +205,38 @@ class _Recorder:
         self.t0 = time.monotonic()
         self.proc: subprocess.Popen[bytes] | None = None
         self.segment, self.seg_start, self.next_segment = "", 0.0, 0
-        self.hide_depth, self.video = 0, True
+        self.hide_depth, self.video, self.mic = 0, True, not _NO_MIC
+        self.audio: list[str] = []  # segments recorded with the mic on
         self.ended = False  # finish() inside a private block starts no segment
         self.start()
 
     def start(self) -> None:
         if not self.video or self.ended:
             return
-        name = f"{self.next_segment:03d}.mov"
+        name, mic = f"{self.next_segment:03d}.mov", self.mic
+        started = self.launch(name, mic)
+        if started is None and mic:
+            # screencapture -g exits at once without an input device or permission.
+            mic, started = False, self.launch(name, False)
+            if started is not None:
+                self.mic = False  # warn once, keep the video
+                warn(MIC_HINT)
+        if started is None:
+            self.video = False  # warn once, keep the step log
+            warn(PERMISSION_HINT)
+            return
+        self.proc, self.seg_start = started
+        self.segment = name
+        self.next_segment += 1
+        if mic:
+            self.audio.append(name)
+
+    def launch(self, name: str, mic: bool) -> tuple[subprocess.Popen[bytes], float] | None:
         seg_start = time.monotonic()
+        cmd = [*SCREENCAPTURE, *([MIC] if mic else []), str(self.dir / name)]
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-I", "-c", WATCHDOG, *SCREENCAPTURE, str(self.dir / name)],
+                [sys.executable, "-I", "-c", WATCHDOG, *cmd],
                 # The recorder's own stdin is DEVNULL: screencapture -v stops
                 # on any typed character it reads.
                 stdin=subprocess.PIPE,
@@ -169,13 +245,30 @@ class _Recorder:
             )
             proc.wait(timeout=START_CHECK)
         except subprocess.TimeoutExpired:
-            self.proc, self.segment, self.seg_start = proc, name, seg_start
-            self.next_segment += 1
-            return
+            return proc, seg_start
         except OSError:
             pass
-        self.video = False  # warn once, keep the step log
-        warn(PERMISSION_HINT)
+        return None
+
+    def transcriber(self) -> list[str] | None:
+        """The command that transcribes the narration, or None; a missing
+        whisper-cli or model is noted in the step log."""
+        if not self.audio:
+            return None
+        whisper = shutil.which(WHISPER[0])
+        models = sorted(WHISPER_MODELS.glob("ggml-*.bin"))
+        if whisper is None or not models:
+            missing = (
+                f"{WHISPER[0]} not found"
+                if whisper is None
+                else f"no ggml-*.bin model in {WHISPER_MODELS}"
+            )
+            self.log("transcript skipped", reason=missing)
+            return None
+        self.log("transcribing", model=models[0].name)
+        args = [str(self.dir), str(models[0]), json.dumps(AFCONVERT)]
+        args += [json.dumps([whisper, *WHISPER[1:]]), *self.audio]
+        return [sys.executable, "-I", "-c", TRANSCRIBE, *args]
 
     def stop(self) -> None:
         if self.proc is None:
@@ -236,7 +329,16 @@ def _end_recording(keep: bool) -> Path | None:
         return None
     rec.ended = True
     rec.stop()
-    rec.log_file.close()
+    transcribe = rec.transcriber() if keep else None
+    rec.log_file.close()  # before the transcriber appends to it
+    if transcribe is not None:
+        subprocess.Popen(
+            transcribe,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,  # outlives the wizard and the Ctrl-C that ended it
+        )
     if keep:
         return rec.dir
     shutil.rmtree(rec.dir)
