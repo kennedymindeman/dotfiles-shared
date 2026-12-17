@@ -101,7 +101,7 @@ def build_settings(
     existing["includeCoAuthoredBy"] = True
     existing["theme"] = "default"
     existing["experimental"] = True
-    existing["defaultPermissionMode"] = "manual"
+    existing["defaultPermissionMode"] = "assisted"
 
     footer = require_object(existing, "footer", "footer")
     footer.update(
@@ -141,7 +141,7 @@ def build_settings(
         {
             "enabled": sandbox_enabled,
             "addCurrentWorkingDirectory": True,
-            "sandboxMcpServers": True,
+            "sandboxMcpServers": False,
             "sandboxLspServers": True,
             "allowBypass": False,
             "allowDevToolAccess": False,

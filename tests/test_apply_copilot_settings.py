@@ -3,11 +3,9 @@
 import importlib.util
 import json
 import os
-import stat
 import tempfile
 import unittest
 from pathlib import Path
-
 
 spec = importlib.util.spec_from_file_location(
     "apply_copilot_settings",
@@ -76,9 +74,10 @@ class CopilotSettingsTests(unittest.TestCase):
             result["disabledMcpServers"],
             ["custom-write-server", "github-mcp-server"],
         )
-        self.assertEqual(result["defaultPermissionMode"], "manual")
+        self.assertEqual(result["defaultPermissionMode"], "assisted")
         self.assertTrue(result["experimental"])
         self.assertTrue(result["sandbox"]["enabled"])
+        self.assertFalse(result["sandbox"]["sandboxMcpServers"])
         self.assertFalse(result["sandbox"]["allowBypass"])
         self.assertFalse(result["sandbox"]["allowDevToolAccess"])
         self.assertFalse(result["sandbox"]["auth"]["git"])
@@ -206,7 +205,7 @@ class CopilotSettingsTests(unittest.TestCase):
         )
 
         self.assertFalse(result["sandbox"]["enabled"])
-        self.assertEqual(result["defaultPermissionMode"], "manual")
+        self.assertEqual(result["defaultPermissionMode"], "assisted")
         self.assertFalse(result["sandbox"]["allowBypass"])
 
     def test_reapplying_settings_is_idempotent(self):
