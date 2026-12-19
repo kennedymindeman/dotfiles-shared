@@ -24,14 +24,7 @@ Remove your scratch files, downloads, packages and task-only caches. Account for
 Use the supplied CLI or credential. Ask if one likely exists. Call one-off APIs directly. Wrap recurring ones as MCP servers.
 
 # Run ending
-Interactive final answers take at most six lines without headings, plus one per decision. Start with the result or `Needs you:` and the blocker.
-Overnight or unattended runs use these headings in order, with "Nothing" for empty sections:
-- Blocked on me (recommendation first)
-- Changed (one bullet per outcome, link PRs or commits)
-- Verified (command, result, tested commit, live or synthetic per claim)
-- Not verified (what I skipped and why)
-- Found (surprises and unrelated issues)
-- Resume (branch, worktree, next step)
+Keep final replies to six lines without headings, plus one per decision. Lead with the result or what you need from the user.
 
 # Answer first
 Lead with the answer or next action. Assume senior engineering knowledge. Explain only what changes the decision unless asked.
