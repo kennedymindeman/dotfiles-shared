@@ -95,6 +95,8 @@ class WikiSearchTests(unittest.TestCase):
         self.assertEqual(self.cli("--section", "例.md", "1"), "Préface")
         self.page("code.md", "# Setup\n````\n```\n# Example\n````\n# Next")
         self.assertIn("# Setup", self.cli("--section", "code.md", "4"))
+        self.page("fence.md", "# Setup\n~~~\n~~~\u00a0\n# Example")
+        self.assertIn("# Setup", self.cli("--section", "fence.md", "4"))
 
     def test_split_identifier_and_excerpt_cleanup(self):
         self.page("x.md", "prefix\nsplit\nterm")

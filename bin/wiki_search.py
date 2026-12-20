@@ -80,7 +80,7 @@ def sections(lines):
     for i, line in enumerate(lines):
         marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
         if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip():
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
                 fence = ""
         elif marker:
             fence = marker[1]
@@ -193,7 +193,7 @@ def candidates(db, words, *, full_page_order_only=False):
     ranked = sorted(
         (
             -matches[rowid],
-            path.rsplit("/", 1)[-1] == "log.md",
+            path == "log.md" or (not full_page_order_only and path.endswith("/log.md")),
             path not in ranks,
             ranks.get(path, len(ranks)) if full_page_order_only else scores[path],
             score,
