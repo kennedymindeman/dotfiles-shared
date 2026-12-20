@@ -435,7 +435,41 @@ sys.path.insert(0, os.environ["WIZARDLIB_DIR"])
 import wizardlib as w
 w.RECORDINGS = Path(os.environ["REC_DIR"])
 w.SCREENCAPTURE = json.loads(os.environ["REC_CMD"])
+w.WHISPER = json.loads(os.environ["REC_WHISPER"])
+w.WHISPER_MODELS = Path(os.environ["REC_MODELS"])
+w.AFCONVERT = json.loads(os.environ["REC_AFCONVERT"])
 w._require_terminal = lambda: None
+"""
+
+# afconvert stand-in: the "audio" is the fake movie's text.
+FAKE_AFCONVERT = """\
+import shutil, sys
+shutil.copyfile(sys.argv[-2], sys.argv[-1])
+"""
+
+# whisper-cli stand-in: one phrase naming the segment it heard and one silence
+# marker. Like the real one, a segment starts early, at the end of the silence
+# before it; DTW token timing (t_dtw, in centiseconds) has the true start.
+FAKE_WHISPER = """\
+import json, os, re, sys
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+args = {flag: arg(flag) for flag in ("-m", "-f", "-of")}
+if not os.path.isfile(args["-m"]) or "-ojf" not in sys.argv:
+    sys.exit(2)
+heard = open(args["-f"]).read()
+if "mic=1" not in heard:
+    sys.exit(3)
+segment = re.search(r"\\d{3}\\.(mov|mp4)", heard).group()
+dtw = 180 if "--dtw" in sys.argv and arg("--dtw") == "tiny" else -1
+phrases = [
+    {"offsets": {"from": 0, "to": 2900}, "text": f" Said in {segment}.", "tokens": [
+        {"text": "[_BEG_]", "t_dtw": 0}, {"text": " Said", "t_dtw": dtw},
+    ]},
+    {"offsets": {"from": 2900, "to": 4000}, "text": " [BLANK_AUDIO]", "tokens": []},
+]
+with open(args["-of"] + ".json", "w") as f:
+    json.dump({"transcription": phrases}, f)
 """
 
 NO_PERMISSION = [sys.executable, "-c", "raise SystemExit(1)"]
@@ -463,19 +497,33 @@ class RecordTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.rec = self.tmp / "recordings"
-        fake = self.tmp / "fake_screencapture.py"
-        fake.write_text(FAKE_SCREENCAPTURE)
-        self.fake = [sys.executable, str(fake)]
+        fakes = {}
+        for name, source in (
+            ("screencapture", FAKE_SCREENCAPTURE),
+            ("afconvert", FAKE_AFCONVERT),
+            ("whisper", FAKE_WHISPER),
+        ):
+            (self.tmp / f"fake_{name}.py").write_text(source)
+            fakes[name] = [sys.executable, str(self.tmp / f"fake_{name}.py")]
+        self.fake, self.whisper = fakes["screencapture"], fakes["whisper"]
+        self.afconvert = fakes["afconvert"]
+        self.model = self.tmp / "models" / "ggml-tiny.bin"
+        self.model.parent.mkdir()
+        self.model.write_text("fake model")
 
-    def wizard(self, body, args, cmd=None):
+    def wizard(self, body, args, cmd=None, env=None):
         script = self.tmp / "wizard.py"
         script.write_text(WIZARD_PRELUDE + textwrap.dedent(body))
         env = {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if k != "SSH_CONNECTION"},
             "WIZARDLIB_DIR": str(BIN),
             "REC_DIR": str(self.rec),
             "REC_CMD": json.dumps(cmd or self.fake),
+            "REC_WHISPER": json.dumps(self.whisper),
+            "REC_MODELS": str(self.model.parent),
+            "REC_AFCONVERT": json.dumps(self.afconvert),
             "PYTHONIOENCODING": "utf-8",
+            **(env or {}),
         }
         return {
             "args": [sys.executable, "-B", str(script), *args],
@@ -484,9 +532,9 @@ class RecordTests(unittest.TestCase):
             "env": env,
         }
 
-    def run_wizard(self, body, *args, cmd=None):
+    def run_wizard(self, body, *args, cmd=None, env=None):
         return subprocess.run(
-            **self.wizard(body, args, cmd),
+            **self.wizard(body, args, cmd, env),
             capture_output=True,
             timeout=60,
             check=False,
@@ -604,6 +652,7 @@ class RecordTests(unittest.TestCase):
                 ("stage", "001.mov", "Two"),
                 ("confirm", "001.mov", "Go?"),
                 ("ask_secret", "001.mov", "Key"),
+                ("ask_secret end", "002.mov", None),
                 ("ask", "002.mov", "Account"),
                 ("ask", "002.mov", "Region"),
                 ("todo", "002.mov", None),
@@ -614,10 +663,10 @@ class RecordTests(unittest.TestCase):
         events = self.events(run)
         self.assertEqual(events[2]["reason"], "sign in")
         self.assertIs(events[6]["answer"], True)
-        self.assertNotIn("answer", events[8])
-        self.assertEqual(events[9]["answer"], "shown-region")
-        self.assertEqual(events[10]["item"], "revoke the old key")
-        self.assertIs(events[12]["ok"], False)
+        self.assertNotIn("answer", events[9])
+        self.assertEqual(events[10]["answer"], "shown-region")
+        self.assertEqual(events[11]["item"], "revoke the old key")
+        self.assertIs(events[13]["ok"], False)
         for e in events:
             if e["segment"] is None:
                 self.assertIsNone(e["offset"])
@@ -913,6 +962,120 @@ class RecordTests(unittest.TestCase):
         self.assertIn("continued", proc.stdout)
         [run] = self.runs()
         self.assertEqual([p.name for p in run.iterdir()], ["steps.jsonl"])
+
+    def test_over_ssh_the_run_only_logs_for_a_client(self):
+        before = time.time()
+        proc = self.run_wizard(
+            """\
+            wiz = w.Wizard("Demo", 1)
+            with CliRunner().isolation(input="\\ns3cret-value\\n"):
+                wiz.stage("Only")
+                with w.private("sign in"):
+                    w.pause("Signed in?")
+                w.ask_secret("Key")
+            wiz.todo.append("x")
+            wiz.finish(ok=False)
+            """,
+            "--record",
+            env={"SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 22", "WIZARD_RECORD_ID": "ab12"},
+        )
+        after = time.time()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("System Settings", proc.stdout)
+        [run] = self.runs()
+        self.assertTrue(run.name.startswith("demo-") and run.name.endswith("-ab12"), run.name)
+        # The fake recorder writes a .mov as soon as it starts.
+        self.assertEqual([p.name for p in run.iterdir()], ["steps.jsonl"])
+        events = self.events(run)
+        self.assertEqual(
+            [e["event"] for e in events],
+            [
+                "stage",
+                "private start",
+                "pause",
+                "private end",
+                "ask_secret",
+                "ask_secret end",
+                "todo",
+                "warn",
+                "finish",
+            ],
+        )
+        for e in events:
+            self.assertIsNone(e["segment"])
+            self.assertTrue(before <= e["t"] <= after, e)
+        self.assertEqual([e["t"] for e in events], sorted(e["t"] for e in events))
+        self.assertNotIn("s3cret-value", (run / "steps.jsonl").read_text())
+
+    def wait_for_transcript(self, run):
+        """The transcriber's closing line in steps.jsonl, once it is written."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            done = [e for e in self.events(run) if e["event"] == "transcript"]
+            if done:
+                return done[0]
+            time.sleep(0.1)
+        self.fail(f"no transcript event in {self.events(run)}")
+
+    def copied_run(self, movies, name="demo-20261220-120000-ab12"):
+        """A kept run with a client's segments copied in, as `movies` maps
+        file name to whether it has audio."""
+        run = self.rec / name
+        run.mkdir(parents=True)
+        (run / "steps.jsonl").write_text('{"event": "finish"}\n')
+        for movie, mic in movies.items():
+            (run / movie).write_text(f"fake video {movie} mic={int(mic)}")
+        return run
+
+    def test_transcribe_turns_copied_segments_into_a_transcript(self):
+        run = self.copied_run({"000.mp4": True, "001.mov": True, "002.mp4": False})
+        (run / "segments.jsonl").write_text("{}\n")
+        proc = self.run_wizard("w.transcribe(sys.argv[1])\n", str(run))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        done = self.wait_for_transcript(run)
+        self.assertEqual((done["phrases"], done["failed"]), (2, ["002.mp4"]))
+        transcript = (run / "transcript.jsonl").read_text().splitlines()
+        self.assertEqual(
+            [json.loads(line) for line in transcript],
+            [
+                {"segment": "000.mp4", "offset": 1.8, "text": "Said in 000.mp4."},
+                {"segment": "001.mov", "offset": 1.8, "text": "Said in 001.mov."},
+            ],
+        )
+        events = self.events(run)
+        self.assertEqual([e["event"] for e in events], ["finish", "transcribing", "transcript"])
+        self.assertEqual(events[1]["model"], "ggml-tiny.bin")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE((run / "transcript.jsonl").stat().st_mode), 0o600)
+
+    def test_transcribe_notes_what_is_missing_in_the_step_log(self):
+        cases = {
+            "no whisper-cli": ({"000.mp4": True}, ["no-such-whisper-cli"], "not found"),
+            "no model": ({"000.mp4": True}, None, "no ggml-*.bin model"),
+            "no movies": ({}, None, "no movies"),
+        }
+        for name, (movies, whisper, reason) in cases.items():
+            with self.subTest(name):
+                run = self.copied_run(movies, name.replace(" ", "-"))
+                env = {"REC_WHISPER": json.dumps(whisper or self.whisper)}
+                if name == "no model":
+                    env["REC_MODELS"] = str(self.tmp / "no-models")
+                proc = self.run_wizard("w.transcribe(sys.argv[1])\n", str(run), env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                last = self.events(run)[-1]
+                self.assertEqual(last["event"], "transcript skipped")
+                self.assertIn(reason, last["reason"])
+                self.assertFalse((run / "transcript.jsonl").exists())
+
+    def test_transcribe_command_line(self):
+        run = self.copied_run({})
+        cli = [sys.executable, "-B", str(BIN / "wizardlib.py")]
+        proc = subprocess.run([*cli, "transcribe", str(run)], capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.events(run)[-1]["reason"], "no movies")
+        proc = subprocess.run([*cli, "transcribe"], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("usage: wizardlib.py transcribe RUN_DIR", proc.stderr)
 
 
 if __name__ == "__main__":

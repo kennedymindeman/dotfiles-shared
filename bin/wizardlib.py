@@ -1,3 +1,9 @@
+# Only for `uv run --script wizardlib.py transcribe <run>`; wizards that import
+# it list these in their own block.
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["click>=8.5,<9", "rich>=15,<16", "questionary>=2.1,<3"]
+# ///
 """Shared helpers for setup wizards: one screen per stage, hidden secret entry,
 idempotent .env upserts, and a closing summary.
 
@@ -15,6 +21,9 @@ click.testing.CliRunner().isolation(input=...).
 
 Running any wizard with --record (macOS) records the screen in segments plus
 a JSON-lines step log under ~/.local/state/wizard-recordings/; see _Recorder.
+Over SSH it only logs, for a client on the computer in front of the user to
+record that screen; `wizardlib.py transcribe <run>` transcribes what it copies
+back.
 """
 
 from __future__ import annotations
@@ -96,6 +105,9 @@ PERMISSION_HINT = (
     "Privacy & Security > Screen & System Audio Recording, then re-run. "
     "Continuing without video."
 )
+WHISPER = ["whisper-cli"]
+WHISPER_MODELS = Path.home() / ".local/share/whisper-cpp"  # first ggml-*.bin wins
+AFCONVERT = ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]  # whisper's input
 # Runs screencapture as its child and stops it with SIGINT when its stdin
 # closes: when the wizard calls stop(), or when the wizard dies by any means,
 # SIGKILL included, since the kernel closes the pipe either way.
@@ -116,6 +128,50 @@ threading.Thread(target=watch, daemon=True).start()
 os._exit(rec.wait())  # skip teardown while the reader thread is blocked
 """
 
+# Runs detached, so the shell prompt never waits on whisper. transcript.jsonl
+# appears in one rename, then a "transcript" line in steps.jsonl says it is
+# complete. A phrase's start comes from DTW token timing: whisper's own
+# segment start runs back over the silence before it, seconds early.
+TRANSCRIBE = r"""
+import json, os, re, subprocess, sys, tempfile, time
+run, model = sys.argv[1], sys.argv[2]
+afconvert, whisper = json.loads(sys.argv[3]), json.loads(sys.argv[4])
+# ggml-small.en-q5_1.bin -> small.en; DTW needs the model's alignment heads.
+preset = re.sub(r"-(q\d_\d|tdrz)$", "", os.path.basename(model)[5:-4]).replace("-", ".")
+dtw = ["--dtw", preset, "-nfa"] if preset in (
+    "tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en",
+    "large.v1", "large.v2", "large.v3", "large.v3.turbo") else []
+lines, failed = [], []
+with tempfile.TemporaryDirectory(dir=run) as tmp:
+    wav, out = os.path.join(tmp, "audio.wav"), os.path.join(tmp, "out")
+    for seg in sys.argv[5:]:
+        try:
+            subprocess.run([*afconvert, os.path.join(run, seg), wav],
+                           check=True, capture_output=True)
+            subprocess.run([*whisper, "-m", model, "-f", wav, "-ojf", "-of", out, "-np", *dtw],
+                           check=True, capture_output=True)
+            with open(out + ".json", encoding="utf-8") as f:
+                phrases = json.load(f)["transcription"]
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+            failed.append(seg)
+            continue
+        for p in phrases:
+            text = p["text"].strip()
+            if not text or re.fullmatch(r"[\[(].*[\])]", text):  # [BLANK_AUDIO]
+                continue
+            starts = [t["t_dtw"] * 10 for t in p.get("tokens", [])
+                      if not t["text"].startswith("[_") and t.get("t_dtw", -1) >= 0]
+            offset = round((starts[0] if starts else p["offsets"]["from"]) / 1000, 2)
+            lines.append({"segment": seg, "offset": offset, "text": text})
+    done = os.path.join(tmp, "transcript.jsonl")
+    with os.fdopen(os.open(done, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(line) + "\n" for line in lines)
+    os.replace(done, os.path.join(run, "transcript.jsonl"))
+with open(os.path.join(run, "steps.jsonl"), "a", encoding="utf-8") as f:
+    line = {"t": round(time.time(), 2), "event": "transcript", "phrases": len(lines)}
+    f.write(json.dumps({**line, "failed": failed}) + "\n")
+"""
+
 # Taken out of sys.argv on import, before a wizard's own argument parsing
 # (click, argparse) runs and rejects it; Wizard() starts the recording.
 _RECORD = "--record" in sys.argv[1:]
@@ -129,12 +185,20 @@ class _Recorder:
     screencapture can't pause, so hiding the screen (ask_secret, w.private)
     ends a segment and showing it again starts the next. Each log line names
     its segment and the offset into it (null while hidden), so a frame can be
-    pulled with `ffmpeg -ss <offset> -i <segment>`."""
+    pulled with `ffmpeg -ss <offset> -i <segment>`.
+
+    Over SSH (SSH_CONNECTION set) the screen in front of the user is on the
+    client, so the run records no video and only logs. A client recording that
+    screen sets WIZARD_RECORD_ID to find the run by its directory suffix, and
+    follows the log's wall-clock `t` to split its own video."""
 
     def __init__(self, title: str) -> None:
         RECORDINGS.mkdir(mode=0o700, parents=True, exist_ok=True)
         slug = re.sub(r"[^a-z0-9]+", "-", str(title).lower()).strip("-") or "wizard"
         base = f"{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
+        client = re.sub(r"[^a-z0-9]+", "", os.environ.get("WIZARD_RECORD_ID", "").lower())
+        if client:
+            base += f"-{client}"
         self.dir, n = RECORDINGS / base, 1
         while True:  # two runs started in the same second
             try:
@@ -149,7 +213,7 @@ class _Recorder:
         self.t0 = time.monotonic()
         self.proc: subprocess.Popen[bytes] | None = None
         self.segment, self.seg_start, self.next_segment = "", 0.0, 0
-        self.hide_depth, self.video = 0, True
+        self.hide_depth, self.video = 0, "SSH_CONNECTION" not in os.environ
         self.ended = False  # finish() inside a private block starts no segment
         self.start()
 
@@ -210,6 +274,7 @@ class _Recorder:
         now = time.monotonic()
         on = self.proc is not None
         line = {
+            "t": round(time.time(), 2),  # UTC epoch seconds, to line up a client's video
             "elapsed": round(now - self.t0, 2),
             "segment": self.segment if on else None,
             "offset": round(now - self.seg_start, 2) if on else None,
@@ -256,6 +321,39 @@ def _log_exception(prev: Callable[..., object]) -> Callable[..., object]:
         prev(tp, value, tb)
 
     return hook
+
+
+def transcribe(run: StrPath) -> None:
+    """Transcribe the narration in a kept run's movies (*.mov, *.mp4) with
+    whisper-cli in the background, into transcript.jsonl. For a client that
+    recorded the screen and mic on another computer and copied its segments
+    into the run; a missing whisper-cli or model is noted in steps.jsonl."""
+    run = Path(run)
+    segments = sorted(p.name for p in run.iterdir() if p.suffix in (".mov", ".mp4"))
+    whisper = shutil.which(WHISPER[0])
+    models = sorted(WHISPER_MODELS.glob("ggml-*.bin"))
+    if not segments:
+        line: dict[str, object] = {"event": "transcript skipped", "reason": "no movies"}
+    elif whisper is None:
+        line = {"event": "transcript skipped", "reason": f"{WHISPER[0]} not found"}
+    elif not models:
+        reason = f"no ggml-*.bin model in {WHISPER_MODELS}"
+        line = {"event": "transcript skipped", "reason": reason}
+    else:
+        line = {"event": "transcribing", "model": models[0].name}
+    with (run / "steps.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": round(time.time(), 2), **line}) + "\n")
+    if line["event"] != "transcribing":
+        return
+    args = [str(run), str(models[0]), json.dumps(AFCONVERT)]
+    args += [json.dumps([whisper, *WHISPER[1:]]), *segments]
+    subprocess.Popen(
+        [sys.executable, "-I", "-c", TRANSCRIBE, *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,  # outlives the SSH session that started it
+    )
 
 
 def _prune_recordings() -> None:
@@ -485,10 +583,12 @@ def ask_secret(prompt: str, current: str | None = None) -> str:
                 prompt_suffix=" ",
             ).strip()
             if not value and current:
-                return current
+                value = current
             if value:
-                return value
+                break
             warn("a value is required")
+    _log("ask_secret end")  # a client recording over SSH resumes its video here
+    return value
 
 
 def select(prompt: str, choices: Sequence[str]) -> str:
@@ -569,3 +669,9 @@ def write_secret_file(path: StrPath, data: str | bytes, mode: int = 0o600) -> No
     except BaseException:
         os.unlink(tmp)
         raise
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "transcribe":
+        sys.exit("usage: wizardlib.py transcribe RUN_DIR")
+    transcribe(sys.argv[2])
