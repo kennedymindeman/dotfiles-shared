@@ -183,7 +183,8 @@ def build_settings(
     )
 
     network = require_object(user_policy, "network", "sandbox.userPolicy.network")
-    network.setdefault("allowOutbound", True)
+    if not isinstance(network.setdefault("allowOutbound", True), bool):
+        raise ValueError("sandbox.userPolicy.network.allowOutbound must be true or false")
     network["allowLocalNetwork"] = False
 
     if platform == "unix":

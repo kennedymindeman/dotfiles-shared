@@ -23,6 +23,7 @@ from dotfiles_profile import resolve_profile
 
 class LinkTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, WEZTERM_CONFIG_FILE=""))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
@@ -687,6 +688,17 @@ class LinkTests(unittest.TestCase):
         self.apply("work")
         actual = json.loads(path.read_text())["sandbox"]["userPolicy"]["network"]
         self.assertEqual(actual, {**network, "allowLocalNetwork": False})
+
+    def test_invalid_outbound_setting_fails_before_writes(self):
+        network = {"allowOutbound": "false"}
+        self.write(
+            self.home / ".copilot/settings.json",
+            json.dumps({"sandbox": {"userPolicy": {"network": network}}}),
+        )
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "allowOutbound"):
+            self.apply("work")
+        self.assertEqual(before, self.snapshot())
 
     def test_work_researcher_has_only_public_web_tools(self):
         with (
