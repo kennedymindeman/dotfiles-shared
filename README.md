@@ -107,8 +107,9 @@ only tracked, unconflicted `.md` files.
 
 If a page contains all the keywords, the command prints up to 20 excerpts,
 including partial matches. Sections matching more distinct keywords come
-first. Within each group, `log.md` comes last. Ties use the page's search
-rank, then the section's rank. Both use SQLite FTS5's BM25 ranking with
+first. Within each group, `log.md` comes last. Ties favor pages containing
+all keywords, then use the page score followed by the section score.
+Both use SQLite FTS5's BM25 ranking with
 extra weight for headings. A separate line index finds the matching line
 within each section. Select up to five relevant excerpts, open the sections
 you need and verify changeable facts against their original sources.

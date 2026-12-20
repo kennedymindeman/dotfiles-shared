@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import unicodedata
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -52,7 +53,9 @@ def linked(info):
 
 def pages(directory, tracked):
     for path in directory.iterdir():
-        if path.name.startswith(".") or not path.name.isprintable():
+        if path.name.startswith(".") or re.search(
+            r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", path.name
+        ):
             continue
         info = path.lstat()
         if linked(info) or (
@@ -104,7 +107,8 @@ def index(db, root):
         tracked = tracked_pages(root)
     for path in pages(root, tracked):
         name = path.relative_to(root).as_posix()
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        with path.open(encoding="utf-8-sig") as source:
+            lines = [line.rstrip("\n") for line in source]
         lines = [re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", line) for line in lines]
         headings = []
         for start, heading, body in sections(lines):
@@ -146,11 +150,11 @@ def excerpt(db, path, start, heading, body, words):
     text = re.sub(r"https?://[^\s)]+", "[link]", text)
     text = re.sub(r"[a-zA-Z0-9_/-]{30,}", "[id]", text)
     suffix = f" [{heading[:55]}]" if heading and lineno != start else ""
-    result = f"{path}:{lineno}:{text[:145]}{suffix}"
-    return "".join(c if c.isprintable() else " " for c in result)
+    result = "".join(c if c.isprintable() else " " for c in text[:145] + suffix)
+    return f"{path}:{lineno}:{result}"
 
 
-def candidates(db, words):
+def candidates(db, words, *, full_page_order_only=False):
     distinct = {}
     for word in words:
         distinct.setdefault(word.lower(), word)
@@ -164,6 +168,17 @@ def candidates(db, words):
     ranks = {path: i for i, (path,) in enumerate(page_hits)}
     if not ranks:
         return [], 0
+    query = " OR ".join(words)
+    # Callers with an established full-page order can retain it and let
+    # section scores decide between partial pages.
+    scores = {}
+    if not full_page_order_only:
+        scores = dict(
+            db.execute(
+                "SELECT path, bm25(pages,0,5,1) FROM pages WHERE pages MATCH ?",
+                (query,),
+            )
+        )
     matches = Counter(
         rowid
         for word in words
@@ -171,7 +186,6 @@ def candidates(db, words):
             "SELECT rowid FROM sections WHERE sections MATCH ?", (word,)
         )
     )
-    query = " OR ".join(words)
     hits = db.execute(
         "SELECT rowid, path, start, bm25(sections,0,0,4,1) FROM sections WHERE sections MATCH ?",
         (query,),
@@ -179,8 +193,9 @@ def candidates(db, words):
     ranked = sorted(
         (
             -matches[rowid],
-            path == "log.md",
-            ranks.get(path, len(ranks)),
+            path.rsplit("/", 1)[-1] == "log.md",
+            path not in ranks,
+            ranks.get(path, len(ranks)) if full_page_order_only else scores[path],
             score,
             path,
             start,
@@ -229,7 +244,7 @@ def main():
         root = Path(args.wiki)
         if not root.is_absolute() or root.drive.startswith("\\\\"):
             parser.error("Expected an absolute local directory")
-        if linked(root.lstat()):
+        if any(linked(p.lstat()) for p in (*reversed(root.parents), root)):
             parser.error("Choose a directory directly instead of a link")
         root = root.resolve(strict=True)
         with closing(sqlite3.connect(":memory:")) as db:
@@ -238,7 +253,11 @@ def main():
                 print(section(db, args.section[0], int(args.section[1])))
             else:
                 words = [
-                    f'"{w}"' for w in re.findall(r"\w+", args.query) if w.strip("_")
+                    f'"{w}"'
+                    for w in re.findall(
+                        r"\w+", unicodedata.normalize("NFC", args.query)
+                    )
+                    if w.strip("_")
                 ]
                 if not words:
                     parser.error("Enter one or more keywords")

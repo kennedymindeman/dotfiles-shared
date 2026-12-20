@@ -12,7 +12,7 @@ class WikiSearchTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        self.base = Path(temp.name).resolve()
         self.wiki = self.base / "wiki"
         self.wiki.mkdir()
         self.script = ROOT / "bin/wiki_search.py"
@@ -103,6 +103,22 @@ class WikiSearchTests(unittest.TestCase):
         self.page("y.md", "marker\x1b https://example.org/path " + "a" * 40)
         self.assertEqual(self.cli("--query", "marker"), "y.md:1:marker [link] [id]")
 
+    def test_page_then_section_scores(self):
+        self.page("both.md", "alpha beta")
+        self.page("one.md", "alpha")
+        self.page("two.md", "# alpha\n# extra\n" + "filler " * 500)
+        hits = self.cli("--query", "alpha beta").splitlines()
+        self.assertTrue(hits[1].startswith("one.md:"), hits)
+        self.page("a.md", "# Intro\ngamma " + "filler " * 100 + "\n# end")
+        self.page("b.md", "# Intro\ngamma\n# end\n" + "filler " * 100)
+        self.assertTrue(self.cli("--query", "gamma").startswith("b.md:"))
+
+    def test_unicode_paths_and_physical_lines(self):
+        name = "a\u00a0b.md"
+        self.page(name, "text\u2028more\n# Notes\nRésumé")
+        self.assertIn(f"{name}:3:", self.cli("--query", "re\u0301sume\u0301"))
+        self.assertIn("# Notes", self.cli("--section", name, "2"))
+
     def test_only_visible_local_markdown(self):
         outside = self.page("../outside/note.md", "marker")
         self.page(".secret.md", "marker")
@@ -122,6 +138,9 @@ class WikiSearchTests(unittest.TestCase):
             (self.wiki / "link.md").symlink_to(outside)
         self.assertEqual(self.cli("--query", "marker"), "")
         self.cli("--wiki", alias, "--query", "marker", error=True)
+        self.page("../outside/nested/note.md", "marker")
+        for mode in [("--query", "marker"), ("--section", "note.md", "1")]:
+            self.cli("--wiki", alias / "nested", *mode, error=True)
         for name in (
             outside,
             "../outside/note.md",
