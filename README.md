@@ -87,6 +87,51 @@ it is on, it restricts sensitive paths, and MCP servers run outside it so they
 can reach their credentials and local services. The launcher disables Copilot's
 built-in MCP servers.
 
+## Search a local wiki manually
+
+The linker does not install or run [wiki_search.py](bin/wiki_search.py).
+To try it from this checkout, choose an approved local directory of UTF-8
+Markdown files. Use Python 3.11+ with SQLite FTS5 (`python3` on Unix).
+
+```sh
+python bin/wiki_search.py --wiki "$HOME/notes" --query "build cache"
+python bin/wiki_search.py --wiki "$HOME/notes" --section guide.md 12
+```
+
+Use the relative path and line number from a result to open that section.
+Use an absolute directory path. You can set `WORK_WIKI_DIR` instead of
+passing `--wiki`. There is no default.
+Each run builds an in-memory index and saves no history. It skips hidden
+entries, links and nested repositories. Inside a Git checkout it searches
+only tracked, unconflicted `.md` files.
+
+If a page contains all the keywords, the command prints up to 20 excerpts,
+including partial matches. Sections matching more distinct keywords come
+first. Within each group, `log.md` comes last. Ties use the page's search
+rank, then the section's rank. Both use SQLite FTS5's BM25 ranking with
+extra weight for headings. A separate line index finds the matching line
+within each section. Select up to five relevant excerpts, open the sections
+you need and verify changeable facts against their original sources.
+
+### Reuse the search in another wiki
+
+To use this in another repository, copy `bin/wiki_search.py` and
+`tests/test_wiki_search.py` with those paths. Run the synthetic tests with
+`python -B -m unittest discover -s tests -p test_wiki_search.py`. Try keywords
+from a familiar page and check that the returned line opens the right section.
+
+The script runs independently of dotfiles. To adapt an existing tool, keep
+its access rules and file selection. Use `sections()` to split Markdown
+outside code fences and `index()` as the reference for the three tables.
+Pass quoted keyword tokens to `candidates()`. Use `section()` to retrieve
+evidence by relative path and line. A line can move between calls if someone
+edits the page.
+
+Before switching, label the sections that answer a sample of real questions.
+Run both searches against the same snapshot. Compare how often a correct
+section appears in the first five and first 20 results, then check whether
+the passages still support the answers.
+
 ## Install agent skills
 
 The shared agents are small single-job agents. The `builder`, `general-purpose`,
