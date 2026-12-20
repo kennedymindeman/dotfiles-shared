@@ -188,6 +188,9 @@ EOF
       ;;
   esac
 
+  if [ "${DOTFILES_ENV:-}" = work ]; then
+    set -- --sandbox "$@"
+  fi
   command copilot \
     --experimental \
     --disable-builtin-mcps \

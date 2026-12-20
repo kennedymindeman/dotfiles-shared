@@ -80,12 +80,29 @@ overrides.
 
 ## Copilot permissions
 
-Copilot uses assisted approvals: a model approves requests it judges safe and
-prompts for the rest. The user-level sandbox is off unless the overlay's
-`copilot/sandbox.json` turns it on; a managed policy can still require it. When
-it is on, it restricts sensitive paths, and MCP servers run outside it so they
-can reach their credentials and local services. The launcher disables Copilot's
-built-in MCP servers.
+Copilot uses assisted approvals. The work profile enables the sandbox for
+commands, MCP servers and language servers. Both work launchers request
+`--sandbox` even if an old overlay opted out. The settings disable bypass,
+Git and GitHub CLI credential injection, developer tool access and local
+network access. Outbound access defaults to on for approved services.
+Existing outbound blocks, host rules and proxy settings remain in place.
+This does not restrict outbound traffic to approved hosts by itself.
+
+The work [researcher](copilot/work/researcher.agent.md) only gets web fetch
+and the two named search and fetch tools in the [optional Exa setup](examples/work-overlay/README.md).
+The launcher disables built-in MCP servers. Without an approved search server,
+provide a public documentation URL. Send only public questions. A short report
+can still carry misleading claims, so check the evidence before acting.
+
+After relinking, start a fresh shell and Copilot session in a project. Run
+`/sandbox status`, `/sandbox policy` and `/mcp list`. Verify local servers show
+`connected (sandboxed)` and try a public lookup with the researcher. Remote
+servers run elsewhere. Localhost services, credential access and some Windows
+proxy configurations can fail under these restrictions. Check the
+[network settings](https://docs.github.com/en/copilot/how-tos/cloud-and-local-sandboxes/configuring-local-sandbox-settings)
+with your administrator before changing access. Only a
+[managed sandbox policy](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#enterprise-managed-sandbox-floor)
+can require Copilot to stop if the sandbox is unavailable.
 
 ## Search a local wiki manually
 
@@ -137,7 +154,8 @@ the passages still support the answers.
 
 The shared agents are small single-job agents. The `builder`, `general-purpose`,
 `researcher`, and `reviewer` agents preload skills from [kennedymindeman/skills](https://github.com/kennedymindeman/skills),
-and the Copilot `researcher` also preloads `research` from [mattpocock/skills](https://github.com/mattpocock/skills).
+and the home Copilot `researcher` also preloads `research` from [mattpocock/skills](https://github.com/mattpocock/skills).
+The work Copilot researcher uses its own instructions without preloaded skills.
 Install those skills for each agent harness you use:
 
 ```sh
@@ -266,7 +284,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 | `powershell/profile.<profile>.ps1` | Sourced after shared PowerShell setup on Windows |
 | `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, arrays of tables such as `[[keys.command]]` append and an entry with the same `key` replaces the shared one, other values replace), e.g. `terminal.default_shell`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
 | `copilot/subagents.json` | Merged subagent fields; unchanged owned fields removed when no longer configured |
-| `copilot/sandbox.json` | `{"enabled": true}` turns the Copilot sandbox on in `~/.copilot/settings.json`; without the file it stays off. A value other than `true` or `false` fails linking. A managed policy can still require the sandbox |
+| `copilot/sandbox.json` | Home defaults to off. Set `{"enabled": true}` to enable the home sandbox with MCP servers outside it. Work always enables both. Both profiles reject non-boolean values. Managed policy can require stricter settings. |
 | `copilot/sensitive.json` | Extra secrets for Copilot, e.g. `{"env": ["EXAMPLE_TOKEN"], "paths": [".config/example"]}`; `env` names join `--secret-env-vars`, home-relative `/`-separated `paths` join the sandbox deny list and launch refusal; invalid files fail linking and refuse launch |
 
 Shell blocks set `DOTFILES_ENV` and `DOTFILES_PRIVATE_DIR` to the selected profile

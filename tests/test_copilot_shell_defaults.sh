@@ -33,6 +33,15 @@ printf '%s\n' "$output" | grep -Fx -- '--disable-builtin-mcps'
 printf '%s\n' "$output" | grep -Fx -- '--no-remote'
 printf '%s\n' "$output" | grep -Fx -- '--no-remote-export'
 printf '%s\n' "$output" | grep -Fx -- '--deny-tool=shell(git clean)'
+if printf '%s\n' "$output" | grep -Fqx -- '--sandbox'; then
+  echo "FAIL: home should follow its saved sandbox setting" >&2
+  exit 1
+fi
+(
+  cd "$tmp/home/projects/demo"
+  HOME="$tmp/home" PATH="$tmp/bin:$PATH" DOTFILES_ENV=work sh -c \
+    '. "$1/copilot/shell-defaults.sh"; copilot --version' sh "$repo"
+) | grep -Fx -- '--sandbox'
 if printf '%s\n' "$output" | grep -q -- '--assisted-approval'; then
   echo "FAIL: assisted approval remains enabled" >&2
   exit 1

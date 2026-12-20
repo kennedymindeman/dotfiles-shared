@@ -146,6 +146,15 @@ try {
     if ($CapturedCopilotArgs -contains '--assisted-approval') {
         throw 'assisted approval remains enabled'
     }
+    if ($CapturedCopilotArgs -contains '--sandbox') {
+        throw 'home should follow its saved sandbox setting'
+    }
+    $env:DOTFILES_ENV = 'work'
+    copilot --version
+    if ($CapturedCopilotArgs -notcontains '--sandbox') {
+        throw 'work launch did not request sandboxing'
+    }
+    $env:DOTFILES_ENV = 'home'
     if ($CapturedCopilotArgs -contains '--deny-tool=shell(git push)') {
         throw 'git push remains permanently denied'
     }
