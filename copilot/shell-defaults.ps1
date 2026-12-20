@@ -368,6 +368,9 @@ function copilot
         '--no-remote-export'
         "--secret-env-vars=$(@($CopilotSecretEnvironmentVariables) + (Get-CopilotOverlaySensitive).env -join ',')"
     )
+    if ($env:DOTFILES_ENV -eq 'work') {
+        $defaults += '--sandbox'
+    }
     $defaults += $CopilotDeniedTools | ForEach-Object { "--deny-tool=$_" }
     & copilot.exe @defaults @args
 }

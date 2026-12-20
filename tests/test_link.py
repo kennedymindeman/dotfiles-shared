@@ -23,6 +23,7 @@ from dotfiles_profile import resolve_profile
 
 class LinkTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, WEZTERM_CONFIG_FILE=""))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
@@ -179,7 +180,7 @@ class LinkTests(unittest.TestCase):
             self.assertIn("# existing shell", (self.home / ".zshrc").read_text())
         settings = json.loads((self.home / ".copilot/settings.json").read_text())
         self.assertEqual(settings["custom"], 123)
-        self.assertFalse(settings["sandbox"]["enabled"])
+        self.assertTrue(settings["sandbox"]["enabled"])
         self.assertTrue(settings["footer"]["showUsername"])
         before = self.snapshot()
         self.apply()
@@ -639,7 +640,7 @@ class LinkTests(unittest.TestCase):
                 self.assertNotIn("Personal automation", str(content), path)
                 self.assertNotIn("personal-model", str(content), path)
         settings = json.loads((self.home / ".copilot/settings.json").read_text())
-        self.assertFalse(settings["sandbox"]["enabled"])
+        self.assertTrue(settings["sandbox"]["enabled"])
         self.assertEqual((self.home / ".dotfiles-env").read_text(), "work\n")
         self.apply("home", self.overlay)
         self.assertFalse((self.home / ".config/work.txt").exists())
@@ -663,10 +664,66 @@ class LinkTests(unittest.TestCase):
         denied = settings["sandbox"]["userPolicy"]["filesystem"]["deniedPaths"]
         self.assertIn(str(self.home / ".config/example"), denied)
 
+    def test_work_sandboxes_copilot_and_mcp_with_existing_settings(self):
+        path = self.home / ".copilot/settings.json"
+        self.write(path, '{"sandbox": {"enabled": false, "sandboxMcpServers": false}}')
+        work = self.work_overlay()
+        self.write(work / "copilot/sandbox.json", '{"enabled": false}')
+        self.apply("work", work)
+        sandbox = json.loads(path.read_text())["sandbox"]
+        for key in ("enabled", "sandboxMcpServers", "sandboxLspServers"):
+            self.assertIs(sandbox[key], True, key)
+        for key in ("allowBypass", "allowDevToolAccess"):
+            self.assertIs(sandbox[key], False, key)
+        self.assertFalse(sandbox["auth"]["git"])
+        self.assertFalse(sandbox["auth"]["gh"])
+        network = sandbox["userPolicy"]["network"]
+        self.assertTrue(network["allowOutbound"])
+        self.assertFalse(network["allowLocalNetwork"])
+
+    def test_work_preserves_blocked_outbound_access(self):
+        path = self.home / ".copilot/settings.json"
+        network = {"allowOutbound": False, "blockedHosts": ["example.test"]}
+        self.write(path, json.dumps({"sandbox": {"userPolicy": {"network": network}}}))
+        self.apply("work")
+        actual = json.loads(path.read_text())["sandbox"]["userPolicy"]["network"]
+        self.assertEqual(actual, {**network, "allowLocalNetwork": False})
+
+    def test_invalid_outbound_setting_fails_before_writes(self):
+        network = {"allowOutbound": "false"}
+        self.write(
+            self.home / ".copilot/settings.json",
+            json.dumps({"sandbox": {"userPolicy": {"network": network}}}),
+        )
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "allowOutbound"):
+            self.apply("work")
+        self.assertEqual(before, self.snapshot())
+
+    def test_work_researcher_has_only_public_web_tools(self):
+        with (
+            patch.object(link, "relink_hooks", return_value={}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            link.plan(
+                ROOT,
+                self.home,
+                "work",
+                "windows" if os.name == "nt" else "linux",
+                powershell_profile=str(self.home / "Documents/PowerShell/profile.ps1"),
+            ).apply(False)
+        agent = self.home / ".copilot/agents/researcher.agent.md"
+        header = agent.read_text(encoding="utf-8").split("---", 2)[1]
+        tools = [line for line in header.splitlines() if line.startswith("tools:")]
+        self.assertEqual(
+            tools, ["tools: [web_fetch, exa/web_search_exa, exa/web_fetch_exa]"]
+        )
+
     def test_copilot_sandbox_stays_off_without_an_overlay_switch(self):
         self.apply("home", self.overlay)
         settings = json.loads((self.home / ".copilot/settings.json").read_text())
         self.assertIs(settings["sandbox"]["enabled"], False)
+        self.assertIs(settings["sandbox"]["sandboxMcpServers"], False)
 
     def test_overlay_can_turn_the_copilot_sandbox_on(self):
         self.write(self.overlay / "copilot/sandbox.json", '{"enabled": true}')

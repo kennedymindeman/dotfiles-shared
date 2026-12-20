@@ -87,6 +87,7 @@ def build_settings(
     sandbox_enabled=False,
     copilot_home=None,
     sensitive_paths=(),
+    sandbox_mcp_servers=False,
 ):
     if not isinstance(existing, dict):
         raise ValueError("Copilot settings must be a JSON object")
@@ -141,7 +142,7 @@ def build_settings(
         {
             "enabled": sandbox_enabled,
             "addCurrentWorkingDirectory": True,
-            "sandboxMcpServers": False,
+            "sandboxMcpServers": sandbox_mcp_servers,
             "sandboxLspServers": True,
             "allowBypass": False,
             "allowDevToolAccess": False,
@@ -182,7 +183,9 @@ def build_settings(
     )
 
     network = require_object(user_policy, "network", "sandbox.userPolicy.network")
-    network.update({"allowOutbound": True, "allowLocalNetwork": False})
+    if not isinstance(network.setdefault("allowOutbound", True), bool):
+        raise ValueError("sandbox.userPolicy.network.allowOutbound must be true or false")
+    network["allowLocalNetwork"] = False
 
     if platform == "unix":
         seatbelt = require_object(user_policy, "seatbelt", "sandbox.userPolicy.seatbelt")

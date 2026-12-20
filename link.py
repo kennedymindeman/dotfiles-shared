@@ -478,13 +478,21 @@ def configured_files(repo, platform, profile="shared"):
     return result
 
 
-def copilot_sandbox_enabled(overlay):
-    """Return the overlay's Copilot sandbox switch; off unless it says true."""
+def shared_files(repo, platform, profile):
+    files = configured_files(repo, platform)
+    researcher = ".copilot/agents/researcher.agent.md"
+    if profile == "work" and researcher in files:
+        files[researcher] = "copilot/work/researcher.agent.md"
+    return files
+
+
+def copilot_sandbox_enabled(overlay, profile):
+    """Validate the overlay even when work requires sandboxing."""
     path = overlay / "copilot/sandbox.json" if overlay else None
     enabled = read_json(path, {}).get("enabled", False) if path else False
     if not isinstance(enabled, bool):
         raise TypeError(f"{path} enabled must be true or false")
-    return enabled
+    return profile == "work" or enabled
 
 
 def overlay_rules(overlay, name):
@@ -762,7 +770,7 @@ def plan(
         raise ValueError(
             "legacy home installation has no ownership record; migrate with the private home installer and review personal MCP/services before switching to work"
         )
-    for relative, source in configured_files(repo, platform).items():
+    for relative, source in shared_files(repo, platform, profile).items():
         installer.file(relative, source)
     # Herdr reads %APPDATA%\herdr on Windows and ~/.config/herdr elsewhere. It
     # writes its own config from Settings, so this is always a copy, never a link,
@@ -891,7 +899,8 @@ def plan(
         str(home),
         "windows" if platform == "windows" else "unix",
         copilot_home=str(installer.copilot_home),
-        sandbox_enabled=copilot_sandbox_enabled(overlay),
+        sandbox_enabled=copilot_sandbox_enabled(overlay, profile),
+        sandbox_mcp_servers=profile == "work",
         sensitive_paths=(
             module.load_sensitive(overlay / "copilot/sensitive.json")["paths"]
             if overlay
