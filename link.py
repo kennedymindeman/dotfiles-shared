@@ -501,6 +501,16 @@ def overlay_rules(overlay, name):
     return "\n" + path.read_text(encoding="utf-8") if path and path.is_file() else ""
 
 
+def home_codex_rules(overlay, default):
+    path = overlay / "agents/home.codex.override.md"
+    if not path.is_file():
+        return default
+    override = path.read_text(encoding="utf-8-sig")
+    if "<!-- dotfiles:begin -->" in override or "<!-- dotfiles:end -->" in override:
+        raise ValueError(f"omit managed block markers from {path}")
+    return override if override.strip() else default
+
+
 def merge_tables(base, extra):
     """Merge TOML tables recursively and append arrays of tables, where an
     overlay entry replaces a shared one with the same "key" (a keybinding);
@@ -795,7 +805,10 @@ def plan(
     if profile == "work":
         rules += "\n" + (repo / "agents/work.md").read_text(encoding="utf-8")
     rules += overlay_rules(overlay, f"{profile}.md")
-    installer.block(".codex/AGENTS.md", rules, markdown=True)
+    codex_rules = rules
+    if profile == "home" and overlay:
+        codex_rules = home_codex_rules(overlay, rules)
+    installer.block(".codex/AGENTS.md", codex_rules, markdown=True)
     installer.retire_home_agents()
     # Claude-only mechanics (its tools, hooks, permission modes) stay out of
     # the harness-neutral files above.

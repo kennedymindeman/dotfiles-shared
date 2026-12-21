@@ -311,6 +311,36 @@ class LinkTests(unittest.TestCase):
         self.assertNotIn("research", settings["subagents"]["agents"])
         self.assertEqual((self.home / ".dotfiles-env").read_text(), "work\n")
 
+    def test_home_codex_override_replaces_only_codex_rules(self):
+        override = self.overlay / "agents/home.codex.override.md"
+        self.write(override, "Compact instructions.\n")
+        codex = self.home / ".codex/AGENTS.md"
+        self.write(codex, "Local notes.\n")
+        self.apply("home", self.overlay)
+        text = codex.read_text()
+        self.assertIn("Local notes.", text)
+        self.assertIn("Compact instructions.", text)
+        self.assertNotIn("Use focused changes", text)
+        self.assertNotIn("Personal automation", text)
+        for path in (".claude/CLAUDE.md", ".copilot/copilot-instructions.md"):
+            text = (self.home / path).read_text()
+            self.assertIn("Use focused changes", text)
+            self.assertIn("Personal automation", text)
+            self.assertNotIn("Compact instructions.", text)
+        self.write(override, "\ufeff  \n")
+        self.apply("home", self.overlay)
+        self.assertIn("Personal automation", codex.read_text())
+        self.assertNotIn("Compact instructions.", codex.read_text())
+
+    def test_codex_override_rejects_nested_markers_before_writing(self):
+        self.apply("home", self.overlay)
+        before = self.snapshot()
+        installed = (self.home / ".codex/AGENTS.md").read_text()
+        self.write(self.overlay / "agents/home.codex.override.md", installed)
+        with self.assertRaisesRegex(ValueError, "markers"):
+            self.apply("home", self.overlay)
+        self.assertEqual(before, self.snapshot())
+
     def test_claude_only_overlay_rules_reach_only_claude(self):
         self.write(self.overlay / "agents/home.claude.md", "Claude mechanics.\n")
         self.apply("home", self.overlay)
