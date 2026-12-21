@@ -495,6 +495,21 @@ def copilot_sandbox_enabled(overlay, profile):
     return profile == "work" or enabled
 
 
+def copilot_mcp_sandbox_enabled(installer, settings):
+    if installer.profile != "work":
+        return False
+    # Home writes false unconditionally. It isn't a saved work preference.
+    if installer.old.get("profile") == "home":
+        return True
+    sandbox = settings.get("sandbox", {})
+    if not isinstance(sandbox, dict):
+        raise ValueError("sandbox must be an object")
+    enabled = sandbox.get("sandboxMcpServers", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("sandbox.sandboxMcpServers must be true or false")
+    return enabled
+
+
 def overlay_rules(overlay, name):
     """Return an optional overlay rules file, prefixed with a blank line."""
     path = overlay / "agents" / name if overlay else None
@@ -913,7 +928,7 @@ def plan(
         "windows" if platform == "windows" else "unix",
         copilot_home=str(installer.copilot_home),
         sandbox_enabled=copilot_sandbox_enabled(overlay, profile),
-        sandbox_mcp_servers=profile == "work",
+        sandbox_mcp_servers=copilot_mcp_sandbox_enabled(installer, settings),
         sensitive_paths=(
             module.load_sensitive(overlay / "copilot/sensitive.json")["paths"]
             if overlay

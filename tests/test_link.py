@@ -694,14 +694,15 @@ class LinkTests(unittest.TestCase):
         denied = settings["sandbox"]["userPolicy"]["filesystem"]["deniedPaths"]
         self.assertIn(str(self.home / ".config/example"), denied)
 
-    def test_work_sandboxes_copilot_and_mcp_with_existing_settings(self):
+    def test_work_preserves_mcp_preference_but_sandboxes_commands(self):
         path = self.home / ".copilot/settings.json"
         self.write(path, '{"sandbox": {"enabled": false, "sandboxMcpServers": false}}')
         work = self.work_overlay()
         self.write(work / "copilot/sandbox.json", '{"enabled": false}')
         self.apply("work", work)
         sandbox = json.loads(path.read_text())["sandbox"]
-        for key in ("enabled", "sandboxMcpServers", "sandboxLspServers"):
+        self.assertIs(sandbox["sandboxMcpServers"], False)
+        for key in ("enabled", "sandboxLspServers"):
             self.assertIs(sandbox[key], True, key)
         for key in ("allowBypass", "allowDevToolAccess"):
             self.assertIs(sandbox[key], False, key)
@@ -710,6 +711,33 @@ class LinkTests(unittest.TestCase):
         network = sandbox["userPolicy"]["network"]
         self.assertTrue(network["allowOutbound"])
         self.assertFalse(network["allowLocalNetwork"])
+
+    def test_work_relink_preserves_each_mcp_setting(self):
+        path = self.home / ".copilot/settings.json"
+        self.apply("work")
+        settings = json.loads(path.read_text())
+        self.assertIs(settings["sandbox"]["sandboxMcpServers"], True)
+        for enabled in (False, True):
+            settings["sandbox"].update(enabled=False, sandboxMcpServers=enabled)
+            self.write(path, json.dumps(settings))
+            self.apply("work")
+            sandbox = json.loads(path.read_text())["sandbox"]
+            self.assertIs(sandbox["sandboxMcpServers"], enabled)
+            self.assertIs(sandbox["enabled"], True)
+
+    def test_work_does_not_inherit_home_mcp_default(self):
+        self.apply("home", self.overlay)
+        self.apply("work")
+        settings = json.loads((self.home / ".copilot/settings.json").read_text())
+        self.assertIs(settings["sandbox"]["sandboxMcpServers"], True)
+
+    def test_work_rejects_invalid_mcp_preference_before_writes(self):
+        path = self.home / ".copilot/settings.json"
+        self.write(path, '{"sandbox": {"sandboxMcpServers": "false"}}')
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "sandboxMcpServers"):
+            self.apply("work")
+        self.assertEqual(before, self.snapshot())
 
     def test_work_preserves_blocked_outbound_access(self):
         path = self.home / ".copilot/settings.json"
