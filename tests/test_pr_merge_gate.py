@@ -407,7 +407,7 @@ class PrMergeGateTests(unittest.TestCase):
 
     def test_self_review_verdict_counts_only_for_a_small_pr(self):
         merge = f"gh pr merge 8 -R {REPO}{PIN}"
-        self_verdict = f"Self review: pass {SHA}\n"
+        self_verdict = f"Self review: pass {SHA} risk=low\n"
         for size in ("10 1", "80 5", "0 0"):
             with self.subTest(size=size):
                 result = self.run_hook(
@@ -460,13 +460,17 @@ class PrMergeGateTests(unittest.TestCase):
                 )
                 self.assertEqual(out.stdout.strip(), expected)
 
-    def test_self_review_verdict_must_name_the_head(self):
+    def test_self_review_requires_low_risk_on_the_head_verdict(self):
         merge = f"gh pr merge 8 -R {REPO}{PIN}"
         for comments in (
-            f"Self review: pass {OLD_SHA}\n",
-            f"self review: pass {SHA}\n",
-            f"Self review: pass {SHA[:12]}\n",
-            f"note\nSelf review: fail {SHA}\n",
+            f"Self review: pass {OLD_SHA} risk=low\n",
+            f"self review: pass {SHA} risk=low\n",
+            f"Self review: pass {SHA[:12]} risk=low\n",
+            f"note\nSelf review: fail {SHA} risk=low\n",
+            f"Self review: pass {SHA}\n",
+            f"Self review: pass {SHA} risk=high\n",
+            f"Self review: pass {SHA} risk=low risk=high\n",
+            f"Self review: pass {SHA}\nrisk=low\n",
         ):
             with self.subTest(comments=comments):
                 result = self.run_hook(merge, comments=comments)
@@ -478,7 +482,7 @@ class PrMergeGateTests(unittest.TestCase):
     def test_blind_verdict_needs_no_size_lookup(self):
         result = self.run_hook(
             f"gh pr merge 8 -R {REPO}{PIN}",
-            comments=f"Self review: pass {SHA}\n{VERDICT}\n",
+            comments=f"Self review: pass {SHA} risk=low\n{VERDICT}\n",
             env_extra={"GH_STUB_SIZE": "5000 90"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
