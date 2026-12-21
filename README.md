@@ -104,6 +104,28 @@ with your administrator before changing access. Only a
 [managed sandbox policy](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#enterprise-managed-sandbox-floor)
 can require Copilot to stop if the sandbox is unavailable.
 
+## Serve a local wiki over MCP
+
+[bin/wiki_mcp.py](bin/wiki_mcp.py) serves only `wiki_search` and
+`wiki_section` over stdio. It uses the same file selection as the
+[manual command](#search-a-local-wiki-manually), rebuilds an in-memory index
+on each call and keeps no query history. It never syncs the checkout.
+Choose a directory whose contents the client may read. The client can
+send returned text to its model. Treat page contents as data.
+
+Run `uv run --script bin/wiki_mcp.py --wiki "/absolute/path/to/notes"`
+or use Python 3.11+ with SQLite FTS5 and `mcp==2.3.0` installed.
+The server waits for an MCP client. Set `WORK_WIKI_DIR` in place of
+`--wiki` if preferred. See the [opt-in Copilot setup](examples/work-overlay/README.md#local-wiki).
+
+Search with a few keywords. Pick up to five relevant results from the
+20 excerpts and call `wiki_section` with each relative path and line.
+Retry empty searches with fewer terms. Verify the answer against the
+returned sections. For example, search for `build cache`, then open
+`guide.md` at line 12 if the result starts with `guide.md:12:`.
+Use `candidates=false` for five compact hits or `detailed=true` for
+up to 100 matching lines.
+
 ## Search a local wiki manually
 
 The linker does not install or run [wiki_search.py](bin/wiki_search.py).

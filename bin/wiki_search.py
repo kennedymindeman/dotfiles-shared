@@ -222,6 +222,16 @@ def section(db, path, line):
     return row[1]
 
 
+def wiki_root(directory):
+    root = Path(directory)
+    if not root.is_absolute() or root.drive.startswith("\\\\"):
+        raise ValueError("Expected an absolute local directory")
+    if any(linked(p.lstat()) for p in (*reversed(root.parents), root)):
+        raise ValueError("Choose a directory directly instead of a link")
+    root = root.resolve(strict=True)
+    return root
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -241,12 +251,7 @@ def main():
     if not args.wiki or not args.wiki.strip():
         parser.error("Set WORK_WIKI_DIR or pass --wiki")
     try:
-        root = Path(args.wiki)
-        if not root.is_absolute() or root.drive.startswith("\\\\"):
-            parser.error("Expected an absolute local directory")
-        if any(linked(p.lstat()) for p in (*reversed(root.parents), root)):
-            parser.error("Choose a directory directly instead of a link")
-        root = root.resolve(strict=True)
+        root = wiki_root(args.wiki)
         with closing(sqlite3.connect(":memory:")) as db:
             index(db, root)
             if args.section:
