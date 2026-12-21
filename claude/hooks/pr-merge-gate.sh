@@ -11,7 +11,7 @@
 #      A verdict naming an older commit doesn't count, unless the only change
 #      from it to the head is deleting files under .pr-assets/. A PR that
 #      changes at most 80 lines in at most 5 files may carry instead
-#        Self review: pass <full 40-character head commit SHA>
+#        Self review: pass <full 40-character head commit SHA> risk=low
 # The merge must also carry --match-head-commit <that head SHA>, so GitHub
 # refuses it if the head moves after these checks. With --delete-branch, no
 # other open PR may have this PR's head branch as its base.
@@ -516,7 +516,7 @@ fi
 # A self-review verdict for the head counts when the PR is small: GitHub's own
 # count of its added plus deleted lines and of its changed files, each within
 # the limit. The pin below ties the merge to the head these counts describe.
-selfverdict="Self review: pass $sha"
+selfverdict="Self review: pass $sha risk=low"
 if [ -z "$covered" ] && printf '%s\n' "$firsts" | grep -Fxq "$selfverdict"; then
   size=$(gh api "repos/$owner/$name/pulls/$num" \
     -q 'if ([.additions, .deletions, .changed_files] | all(type == "number"))
@@ -540,8 +540,10 @@ After a blind review of this commit passes, post a PR comment (as the repo's
 owner, a member, or a collaborator) whose first line is exactly:
   $verdict
 for example: gh pr comment $num -R $owner/$name --body-file <file>
-A PR that changes at most $SELF_LINES lines in $SELF_FILES files may instead carry, after you
-have read its whole diff, the first line:
+Require blind review for changes to stored data, loading saved state,
+calculations, external actions or hard-to-undo actions. If unsure, use blind review.
+Only after reading the whole diff and ruling out these risks, a PR changing
+at most $SELF_LINES lines in $SELF_FILES files may instead carry the first line:
   $selfverdict
 A verdict for an older commit doesn't count: a new commit needs a new review,
 unless the only change since it is deleting files under .pr-assets/."
