@@ -31,3 +31,30 @@ use the [overlay commands](../../README.md#add-a-private-overlay). Do not point
 them at this unedited example. Keep the work repository separate from personal
 history, account details, notifications, and automation. Store credentials outside
 Git, using a credential manager.
+
+## Local wiki
+
+Merge this entry into the private overlay's Copilot MCP configuration.
+Keep existing servers. Replace both paths with approved absolute paths
+and use an unused server name. If the overlay has no configuration yet,
+save this as `copilot/mcp-config.json` and map `".copilot/mcp-config.json"`
+to `"copilot/mcp-config.json"` in the profile's `files` map.
+
+```json
+{
+  "mcpServers": {
+    "local-wiki": {
+      "type": "local",
+      "command": "uv",
+      "args": ["run", "--script", "C:/tools/dotfiles-shared/bin/wiki_mcp.py", "--wiki", "C:/notes"],
+      "tools": ["wiki_search", "wiki_section"]
+    }
+  }
+}
+```
+
+Relink and start a new session. Check `/mcp list`, search for terms on a
+known page, then open its section by path and line. Compare with the existing
+search on the same local questions before changing any agent instructions.
+See [server setup](../../README.md#serve-a-local-wiki-over-mcp) for dependencies
+and how to use an existing Python environment.
