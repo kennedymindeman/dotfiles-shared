@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -61,14 +62,30 @@ class StatuslineTests(unittest.TestCase):
             **extra,
         }
 
-    def run_script(self, payload, columns=100):
-        env = {**os.environ, "HOME": str(self.home), "TZ": "UTC0"}
+    def idle_payload(self, idle, **kwargs):
+        """A payload whose transcript was last written idle seconds ago."""
+        transcript = self.home / "transcript.jsonl"
+        transcript.touch()
+        os.utime(transcript, (self.now - idle, self.now - idle))
+        return self.payload(transcript_path=str(transcript), **kwargs)
+
+    def write_waits(self, **files):
+        waits = self.home / ".cache/claude-wait/test-session"
+        waits.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (waits / name).write_bytes(content)
+        return waits
+
+    def run_script(self, payload, columns=100, **extra_env):
+        env = {**os.environ, "HOME": str(self.home), "TZ": "UTC0", **extra_env}
         env.pop("COLUMNS", None)
         if columns is not None:
             env["COLUMNS"] = str(columns)
         result = subprocess.run(
             [BASH, str(SCRIPT)],
-            input=json.dumps(payload).encode(),
+            input=payload
+            if isinstance(payload, bytes)
+            else json.dumps(payload).encode(),
             env=env,
             capture_output=True,
             check=False,
@@ -172,8 +189,169 @@ class StatuslineTests(unittest.TestCase):
                 self.assertRegex(
                     self.run_script(payload)[1], rf"cache {warning}(\dm)?$"
                 )
-        payload["context_window"]["current_usage"]["cache_creation_input_tokens"] = 60000
+        payload["context_window"]["current_usage"]["cache_creation_input_tokens"] = (
+            60000
+        )
         self.assertIn("MISS 60k", self.run_script(payload)[1])
+
+    def test_idle_session_marks_old_numbers(self):
+        for idle, prefix in (
+            (0, ""),
+            (540, ""),
+            (660, f"as of {self.clock(self.now - 660)}: "),
+            (3 * 3600, f"as of {self.clock(self.now - 3 * 3600)}: "),
+        ):
+            with self.subTest(idle=idle):
+                usage = self.run_script(self.idle_payload(idle))[0]
+                self.assertTrue(usage.lstrip().startswith(f"{prefix}5h ▓"), usage)
+                self.assertEqual(len(usage), 96)
+        # A narrow terminal drops detail, never the mark.
+        usage = self.run_script(self.idle_payload(10800), columns=30)[0]
+        self.assertEqual(
+            usage, f"as of {self.clock(self.now - 10800)}: 5h 41% · week 24%"
+        )
+
+    def test_last_reply_comes_from_prompt_cache(self):
+        # The transcript was just written, but not by a reply.
+        for ttl, seconds in (("5m", 300), ("1h", 3600)):
+            for idle in (60, 7200):
+                with self.subTest(ttl=ttl, idle=idle):
+                    payload = self.idle_payload(0)
+                    payload["prompt_cache"] = {
+                        "ttl": ttl,
+                        "expires_at": self.now - idle + seconds,
+                    }
+                    mark = f"as of {self.clock(self.now - idle)}: "
+                    check = self.assertIn if idle > 600 else self.assertNotIn
+                    check(mark, self.run_script(payload)[0])
+
+    def test_finished_window_never_shows_percent(self):
+        for reset in (self.now - 9000, None, self.now + 3600):
+            with self.subTest(reset=reset):
+                self.five_reset = reset
+                usage = self.run_script(self.idle_payload(6 * 3600))[0]
+                self.assertNotIn("41%", usage)
+                self.assertIn("24%", usage)
+        # With no percent left on the line, there is nothing to mark.
+        self.five_reset = self.week_reset = self.now - 600
+        usage = self.run_script(self.idle_payload(3600))[0]
+        self.assertTrue(usage.lstrip().startswith("5h already reset"), usage)
+
+    def test_model_name_is_printed_as_text(self):
+        payload = self.payload()
+        payload["model"]["display_name"] = (
+            "A\x1b]0;x\x07\x9b2J\x7f\n\x1fB C:\\code\\new %s é"
+        )
+        chrome = self.run_script(payload)[1]
+        self.assertEqual(
+            chrome, "A]0;x2JB C:\\code\\new %s é · ctx 25% used · cache 90%"
+        )
+
+    def test_waiting_message_is_printed_as_text(self):
+        self.write_waits(
+            ask=rb"open D:\apps\x \033[2J" + b"\r\n",
+            build=b"C:\\code\\new \x1b]0;x\x07\x1b[2J \xc2\x9b1m\xc2\xc2\x9b\x9b %s "
+            + "é ▓\n".encode(),
+        )
+        chrome = self.run_script(self.payload())[1]
+        self.assertEqual(
+            chrome,
+            "waiting on you: open D:\\apps\\x \\033[2J"
+            " · waiting: C:\\code\\new ]0;x[2J 1m %s é ▓"
+            " · Example · ctx 25% used · cache 90%",
+        )
+        # The script's own colors still work.
+        self.assertIn("\x1b[0;33mwaiting on you: ", self.raw)
+
+    @unittest.skipIf(
+        os.name == "nt" or getattr(os, "geteuid", int)() == 0,
+        "needs a file its owner can't read",
+    )
+    def test_unreadable_waiting_file_is_skipped(self):
+        waits = self.write_waits(a=b"the build\n", b=b"secret\n")
+        (waits / "b").chmod(0)
+        chrome = self.run_script(self.payload())[1]
+        self.assertTrue(chrome.startswith("waiting: the build · Example"), chrome)
+
+    def test_wrong_type_drops_only_that_field(self):
+        five, week = "5h ▓▓▓▓░░░░░░ 41%", "week ▓▓░░░░░░░░ 24%"
+        ctx, cache = "ctx 25% used", "cache 90%"
+        every = {five, week, "Example", ctx, cache}
+        for path, lost in (
+            ("model", {"Example"}),
+            ("model.display_name", {"Example"}),
+            ("context_window", {ctx, cache}),
+            ("context_window.remaining_percentage", {ctx}),
+            ("context_window.current_usage", {cache}),
+            ("rate_limits", {five, week}),
+            ("rate_limits.five_hour", {five}),
+            ("rate_limits.five_hour.used_percentage", {five}),
+            ("rate_limits.seven_day", {week}),
+            ("prompt_cache", set()),
+            ("session_id", set()),
+            ("transcript_path", set()),
+        ):
+            for bad in ([1], {"x": 1}, True, None, 5 if "percent" not in path else "5"):
+                with self.subTest(path=path, bad=bad):
+                    payload = self.payload()
+                    *parents, last = path.split(".")
+                    target = payload
+                    for key in parents:
+                        target = target[key]
+                    target[last] = bad
+                    output = "\n".join(self.run_script(payload))
+                    for text in every - lost:
+                        self.assertIn(text, output)
+                    for text in lost:
+                        self.assertNotIn(text, output)
+        for payload in (b"", b"{bad", b"[]", b'"text"'):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.run_script(payload), [""])
+
+    def test_impossible_percent_is_left_out(self):
+        for five in (150, 100.4, -5, 1e30):
+            with self.subTest(five=five):
+                usage = self.run_script(self.payload(five=five))[0]
+                self.assertTrue(usage.lstrip().startswith("week "), usage)
+        for five in (0, 100):
+            with self.subTest(five=five):
+                self.assertIn(f" {five}%", self.run_script(self.payload(five=five))[0])
+
+    def test_impossible_reset_is_left_out(self):
+        for reset in (0, -1, 1e30, (self.now + 7200) * 1000, self.now + 86400, "x"):
+            with self.subTest(reset=reset):
+                self.five_reset = reset
+                usage = self.run_script(self.payload())[0]
+                self.assertTrue(usage.lstrip().startswith("5h ▓▓▓▓░░░░░░ 41% · week"))
+
+    def test_token_count_is_never_run(self):
+        marker = self.home / "ran"
+        for key in ("input_tokens", "cache_read_input_tokens"):
+            for bad in (f"a[$(touch '{marker.as_posix()}')]", 1e300, -1):
+                with self.subTest(key=key, bad=bad):
+                    payload = self.payload()
+                    payload["context_window"]["current_usage"][key] = bad
+                    self.assertIn("ctx 25% used", self.run_script(payload)[1])
+                    self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "bash 4.2 and later don't call date")
+    def test_gnu_date_on_mac(self):
+        fake = self.home / "bin/date"
+        fake.parent.mkdir()
+        fake.write_text(
+            "#!/bin/sh\n"
+            "case $1 in\n"
+            '-d) exec /bin/date -r "${2#@}" "$3" ;;\n'
+            '+*) exec /bin/date "$1" ;;\n'
+            '*) echo "date: $2: No such file or directory" >&2; exit 1 ;;\n'
+            "esac\n"
+        )
+        fake.chmod(0o755)
+        usage = self.run_script(
+            self.payload(), PATH=f"{fake.parent}{os.pathsep}{os.environ['PATH']}"
+        )[0]
+        self.assertIn(f"41% resets {self.five_at} · week", usage)
+        self.assertTrue(usage.endswith(f"resets {self.week_at}"))
 
 
 if __name__ == "__main__":
