@@ -18,7 +18,9 @@ esc=$'\033'
 # num drops a value of the wrong type or out of range; text drops control
 # characters. A reset can't be before 2023-11 or more than one window (plus an
 # hour of clock error) away. replied is when the last reply came, worked out
-# from the prompt cache's expiry.
+# from the prompt cache's expiry. After /clear the old session's limits still
+# come, with no sign of their age: no prompt cache and no context use. limits
+# leaves them out until the next reply.
 IFS=$'\037' read -r ctx_size remaining c_read c_write c_in \
   five five_reset week week_reset replied sid model tpath < <(jq -r '
   def num(f; $min; $max): [f?][0]
@@ -26,6 +28,9 @@ IFS=$'\037' read -r ctx_size remaining c_read c_write c_in \
   def tokens(f): num(f; 0; 1e12);
   def percent(f): num(f; 0; 100);
   def reset(f; $window): num(f; 1.7e9; now + $window + 3600);
+  def limits(f): if .prompt_cache == null and (.context_window
+    | type == "object" and (.context_window_size | type) == "number"
+    and .remaining_percentage == null and .current_usage == null) then null else f end;
   def text(f): [f?][0] | if type == "string"
     then explode | map(select(. > 31 and (. < 127 or . > 159))) | implode
     else null end;
@@ -34,9 +39,9 @@ IFS=$'\037' read -r ctx_size remaining c_read c_write c_in \
     (tokens(.context_window.current_usage.cache_read_input_tokens) // 0),
     (tokens(.context_window.current_usage.cache_creation_input_tokens) // 0),
     (tokens(.context_window.current_usage.input_tokens) // 0),
-    percent(.rate_limits.five_hour.used_percentage),
+    limits(percent(.rate_limits.five_hour.used_percentage)),
     reset(.rate_limits.five_hour.resets_at; 18000),
-    percent(.rate_limits.seven_day.used_percentage),
+    limits(percent(.rate_limits.seven_day.used_percentage)),
     reset(.rate_limits.seven_day.resets_at; 604800),
     num(.prompt_cache | .expires_at - {"5m": 300, "1h": 3600}[.ttl]; 1.7e9; now),
     text(.session_id), text(.model.display_name), text(.transcript_path) ]
@@ -122,7 +127,7 @@ fi
 
 # add_window <name> <percent> <resets_at> <reset label> <window seconds> appends
 # to $usage and counts its columns in $usage_len.
-# $detail: 2 all, 1 no bar, 0 percent only.
+# $detail: 2 all, 1 no bar, 0 percent only, -1 also a short mark for old numbers.
 add_window() {
   [ -z "$2" ] && return
   local text="$1" bar="" color="${esc}[0m" mark="" i
@@ -155,10 +160,11 @@ add_window() {
 # Claude Code cuts lines wider than the terminal minus four columns, so drop
 # detail until the line fits. With no known width, show it all at the left.
 case $columns in ''|*[!0-9]*) max="" ;; *) max=$((columns - 4)) ;; esac
-for detail in 2 1 0; do
+for detail in 2 1 0 -1; do
   usage="" usage_len=0 prefix=""
   add_window 5h "$five" "$five_reset" "$five_label" 18000
   add_window week "$week" "$week_reset" "$week_label" 604800
+  [ "$detail" -lt 0 ] && [ -n "$prefix" ] && prefix="old: "
   # First on the line, so a cut at the right edge can't remove it.
   usage="$prefix$usage"
   usage_len=$((usage_len + ${#prefix}))

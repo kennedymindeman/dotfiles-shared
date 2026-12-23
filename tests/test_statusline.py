@@ -207,9 +207,27 @@ class StatuslineTests(unittest.TestCase):
                 self.assertEqual(len(usage), 96)
         # A narrow terminal drops detail, never the mark.
         usage = self.run_script(self.idle_payload(10800), columns=30)[0]
-        self.assertEqual(
-            usage, f"as of {self.clock(self.now - 10800)}: 5h 41% · week 24%"
-        )
+        self.assertEqual(usage.strip(), "old: 5h 41% · week 24%")
+
+    def test_limits_wait_for_a_reply_after_clear(self):
+        # What Claude Code sends after /clear: old limits, a new transcript.
+        payload = self.idle_payload(0)
+        payload["context_window"] = {
+            "context_window_size": 200000,
+            "remaining_percentage": None,
+            "current_usage": None,
+        }
+        for cache in ({}, {"prompt_cache": None}):
+            with self.subTest(cache=cache):
+                output = "\n".join(self.run_script({**payload, **cache}))
+                self.assertNotIn("%", output)
+                self.assertIn("Example", output)
+
+    def test_old_mark_shortens_in_a_very_narrow_terminal(self):
+        payload = self.idle_payload(3 * 3600, five=95, week=72)
+        usage = self.run_script(payload, columns=40)[0]
+        self.assertEqual(usage.strip(), "old: 5h 95% !! · week 72% !")
+        self.assertLessEqual(len(usage), 36)
 
     def test_last_reply_comes_from_prompt_cache(self):
         # The transcript was just written, but not by a reply.
