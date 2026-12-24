@@ -824,6 +824,8 @@ def plan(
     if profile == "home" and overlay:
         codex_rules = home_codex_rules(overlay, rules)
     installer.block(".codex/AGENTS.md", codex_rules, markdown=True)
+    # Antigravity's global rules file.
+    installer.block(".gemini/AGENTS.md", rules, markdown=True)
     installer.retire_home_agents()
     # Claude-only mechanics (its tools, hooks, permission modes) stay out of
     # the harness-neutral files above.

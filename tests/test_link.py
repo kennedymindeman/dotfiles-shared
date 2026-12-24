@@ -322,7 +322,11 @@ class LinkTests(unittest.TestCase):
         self.assertIn("Compact instructions.", text)
         self.assertNotIn("Use focused changes", text)
         self.assertNotIn("Personal automation", text)
-        for path in (".claude/CLAUDE.md", ".copilot/copilot-instructions.md"):
+        for path in (
+            ".claude/CLAUDE.md",
+            ".gemini/AGENTS.md",
+            ".copilot/copilot-instructions.md",
+        ):
             text = (self.home / path).read_text()
             self.assertIn("Use focused changes", text)
             self.assertIn("Personal automation", text)
@@ -349,6 +353,7 @@ class LinkTests(unittest.TestCase):
         self.assertIn("Claude mechanics", claude)
         for relative in (
             ".codex/AGENTS.md",
+            ".gemini/AGENTS.md",
             ".copilot/copilot-instructions.md",
         ):
             with self.subTest(relative=relative):
@@ -391,6 +396,7 @@ class LinkTests(unittest.TestCase):
                 self.assertFalse((self.home / "AGENTS.md").exists())
                 for relative in (
                     ".codex/AGENTS.md",
+                    ".gemini/AGENTS.md",
                     ".claude/CLAUDE.md",
                     ".copilot/copilot-instructions.md",
                 ):
@@ -477,6 +483,7 @@ class LinkTests(unittest.TestCase):
         expected = text.encode("utf-8")
         for relative, sources in {
             ".codex/AGENTS.md": ("Core", "Home"),
+            ".gemini/AGENTS.md": ("Core", "Home"),
             ".claude/CLAUDE.md": ("Core", "Home", "Claude"),
             ".copilot/copilot-instructions.md": ("Copilot", "Core", "Home"),
         }.items():
