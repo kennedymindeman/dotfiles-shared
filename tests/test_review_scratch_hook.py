@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -181,6 +182,12 @@ class ReviewScratchHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
 
 
+class ReviewerAgentTests(unittest.TestCase):
+    def test_agent_hook_blocks_when_the_hook_times_out(self):
+        frontmatter = AGENT.read_text(encoding="utf-8").split("---")[1]
+        self.assertIn("onFailure: block", frontmatter)
+
+
 @unittest.skipUnless(
     os.name == "nt" and shutil.which("jq") and shutil.which("sh"),
     "needs Windows, Git Bash and jq",
@@ -206,16 +213,16 @@ class WindowsReviewScratchHookTests(unittest.TestCase):
         self.scratch = self.tmp / name
         self.assertTrue(self.scratch.is_dir())
 
-    def write(self, path):
+    def write(self, path, hook=HOOK):
         return subprocess.run(
-            ["sh", HOOK.as_posix()],
+            ["sh", hook.as_posix()],
             input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(path)}}),
             env={
                 **os.environ,
                 "TMPDIR": self.tmp.as_posix(),
                 "HOME": self.home.as_posix(),
             },
-            capture_output=True, check=False, text=True,
+            capture_output=True, check=False, encoding="utf-8", errors="replace",
         )
 
     def assertAllowed(self, path):
@@ -229,9 +236,105 @@ class WindowsReviewScratchHookTests(unittest.TestCase):
 
     def junction(self, link, target):
         subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            f'cmd /c mklink /J "{link}" "{target}"',
             capture_output=True, check=True,
         )
+
+    def raw_junction(self, link, target):
+        """Store `target` as is; mklink would rewrite it to a drive letter."""
+        import ctypes
+        from ctypes import wintypes
+
+        os.mkdir(link)
+        self.addCleanup(os.rmdir, link)
+        stored = target.encode("utf-16-le")
+        data = struct.pack("<HHHH", 0, len(stored), len(stored) + 2, 0)
+        data += stored + b"\0" * 4
+        data = struct.pack("<IHH", 0xA0000003, len(data), 0) + data
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        # GENERIC_WRITE, share all, OPEN_EXISTING, backup semantics + open the link.
+        handle = wintypes.HANDLE(
+            kernel.CreateFileW(str(link), 0x40000000, 7, None, 3, 0x02200000, None)
+        )
+        done = kernel.DeviceIoControl(  # FSCTL_SET_REPARSE_POINT
+            handle, 0x900A4, data, len(data), None, 0,
+            ctypes.byref(wintypes.DWORD()), None,
+        )
+        error = ctypes.get_last_error()
+        kernel.CloseHandle(handle)
+        if not done:
+            raise ctypes.WinError(error)
+
+    def assertCannotEscape(self, path, reason):
+        """Write as Windows would if the hook allows it, to prove the escape."""
+        before = {p: p.read_text() for p in self.repo.iterdir()}
+        result = self.write(path)
+        if result.returncode == 0:
+            Path(path).write_text("escaped\n")
+            after = {p: p.read_text() for p in self.repo.iterdir()}
+            self.assertEqual(after, before, f"{path!a} was allowed and landed outside")
+        self.assertEqual(result.returncode, 2, f"{path!a} was allowed")
+        self.assertIn(f"({reason}", result.stderr)
+
+    def test_blocks_junctions_git_bash_misreads(self):
+        import ctypes
+
+        volume = ctypes.create_unicode_buffer(80)
+        self.assertTrue(
+            ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(
+                self.repo.anchor, volume, 80
+            )
+        )
+        rest = str(self.repo)[3:]
+        for name, target in (
+            ("volume", "\\??\\" + volume.value[4:] + rest),
+            ("globalroot", f"\\??\\GLOBALROOT\\DosDevices\\{self.repo}"),
+        ):
+            with self.subTest(name):
+                self.raw_junction(self.scratch / name, target)
+                self.assertCannotEscape(self.scratch / name / "a.py", "link in the path")
+                self.assertCannotEscape(self.scratch / name / "new/a.py", "link in the path")
+
+    def test_blocks_links_with_names_too_long_for_git_bash(self):
+        # 258 UTF-8 bytes each. The one ending in ; also checks that Git Bash does
+        # not rewrite the path as a list on its way to PowerShell.
+        for name in ("\u4e2d" * 86, "\u4e2d" * 85 + "aa;"):
+            with self.subTest(name[-1:]):
+                self.junction(self.scratch / name, self.repo)
+                self.assertCannotEscape(self.scratch / name / "a.py", "name over 255 bytes")
+        target = self.repo / "app.py"
+        target.write_text("x\n")
+        name = "\u4e2d" * 85 + "\u4e2e"
+        os.link(target, self.scratch / name)
+        self.assertCannotEscape(self.scratch / name, "name over 255 bytes")
+        self.assertAllowed(self.scratch / ("\u4e2d" * 60) / "a.py")
+
+    def test_blocks_names_that_may_be_tidied_into_a_link(self):
+        target = self.repo / "app.py"
+        target.write_text("x\n")
+        os.link(target, self.scratch / "linked.py")
+        self.assertBlocked(f"{self.scratch}\\linked.py\t", "not a path like")
+        self.assertBlocked(f"{self.scratch}\\linked.py\n", "not a path like")
+        self.assertBlocked(f"{self.scratch}\\linked.py ", "name ends in a dot or space")
+        self.assertBlocked(f"{self.scratch}\\linked.py\u00a0", "name ends in a space")
+        # e plus an accent, half a surrogate pair, and what jq may turn that into.
+        self.junction(self.scratch / "\u00e9", self.repo)
+        self.assertBlocked(self.scratch / "e\u0301/a.py", "unusual Unicode")
+        self.assertBlocked(self.scratch / "\ud800/a.py", "")  # jq versions differ
+        self.assertBlocked(self.scratch / "\ufffd/a.py", "unusual Unicode")
+
+    def test_blocks_device_names(self):
+        for name in ("NUL", "con", "COM1.txt", "lpt9", "COM\u00b9", "NUL .txt", "CONOUT$"):
+            self.assertBlocked(self.scratch / name, "device name")
+        self.assertBlocked(self.scratch / "AUX/a.py", "device name")
+        self.assertAllowed(self.scratch / "console.py")
+
+    def test_blocks_very_long_and_deep_paths_quickly(self):
+        self.assertBlocked(f"{self.repo}\\n" + "\\a" * 600 + "\\f", "path too long")
+        self.assertBlocked(f"{self.scratch}\\n" + "\\a" * 33, "more than 32 folders")
+        self.assertBlocked(self.scratch / ("a" * 200) / "b.py", "path over 259")
+        self.assertAllowed(f"{self.scratch}\\n" + "\\a" * 15)
 
     def test_allows_the_scratch_and_findings_folders(self):
         for path in (
@@ -239,6 +342,7 @@ class WindowsReviewScratchHookTests(unittest.TestCase):
             self.scratch / "new/nested/probe.py",
             self.scratch / "probe..py",
             self.scratch / "a name.py",
+            self.scratch / "caf\u00e9;/a.py",
             self.findings / "repo-pr3-abc1234-blind.md",
         ):
             self.assertAllowed(path)
@@ -354,20 +458,19 @@ class WindowsReviewScratchHookTests(unittest.TestCase):
                         capture_output=True, check=True,
                     )
 
-    def test_blocks_when_access_cannot_be_read(self):
+    def test_blocks_when_a_check_cannot_run(self):
         text = HOOK.read_text(encoding="utf-8")
-        self.assertIn("powershell.exe", text)
+        existing = self.scratch / "a.py"
+        existing.write_text("x\n")
+        self.assertAllowed(existing)
         broken = self.base / "hook.sh"
-        broken.write_text(
-            text.replace("powershell.exe", "missing.exe"), encoding="utf-8", newline="\n"
-        )
-        result = subprocess.run(
-            ["sh", broken.as_posix()],
-            input=json.dumps({"tool_input": {"file_path": str(self.scratch / "a.py")}}),
-            env={**os.environ, "TMPDIR": self.tmp.as_posix(), "HOME": self.home.as_posix()},
-            capture_output=True, check=False, text=True,
-        )
-        self.assertEqual(result.returncode, 2)
+        for tool in ("powershell.exe", "fsutil.exe"):
+            with self.subTest(tool):
+                self.assertIn(tool, text)
+                broken.write_text(
+                    text.replace(tool, "missing.exe"), encoding="utf-8", newline="\n"
+                )
+                self.assertEqual(self.write(existing, broken).returncode, 2)
 
 
 if __name__ == "__main__":
