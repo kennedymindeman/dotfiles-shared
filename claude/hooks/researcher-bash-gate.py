@@ -22,7 +22,7 @@ import shlex
 import sys
 from pathlib import Path
 
-WRAPPER = str(Path.home() / ".claude/hooks/research-fetch.py")
+WRAPPER = (Path.home() / ".claude/hooks/research-fetch.py").as_posix()
 SAFE = re.compile(r"[A-Za-z0-9 _\-./:=,+@%'\"]*")
 ALLOWED = """researcher Bash runs only ~/.claude/hooks/research-fetch.py, one call at a
 time, with no shell syntax (no ; & | $ ` ( ) < > * ? ~ \\ or newlines):

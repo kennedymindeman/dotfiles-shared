@@ -631,7 +631,8 @@ def clean_stale_gets(root):
 
 def main(argv):
     signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGHUP, stop)
+    if hasattr(signal, "SIGHUP"):  # Windows has none
+        signal.signal(signal.SIGHUP, stop)
     signal.signal(signal.SIGINT, stop)
     cmd, args = (argv or ["(none)"])[0], argv[1:]
     # Tools read config from their working dir (yt-dlp.conf, uv.toml), so never

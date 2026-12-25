@@ -486,6 +486,31 @@ def shared_files(repo, platform, profile):
     return files
 
 
+def windows_python_hook(script):
+    """Return a launcher to install in place of a Python hook. On Windows
+    python3 is often a Store stub that runs nothing, so the hook's own #! line
+    fails; the launcher names the linking Python instead. Exit 2 blocks the
+    tool call when either file has gone."""
+    python, script = (
+        shlex.quote(str(path).replace(chr(92), "/")) for path in (sys.executable, script)
+    )
+    return f"""#!/bin/sh
+# Written by the dotfiles linker; rerun link.ps1 after moving Python or the checkout.
+python={python}
+script={script}
+[ -f "$python" ] && [ -f "$script" ] || {{
+  echo "cannot run $script with $python; rerun link.ps1" >&2
+  exit 2
+}}
+# Python reads home from USERPROFILE, but the shell expands ~ from HOME.
+USERPROFILE=$(cygpath -w "$HOME") || exit 2
+# Without this Git Bash rewrites an argument such as /r/name to R:/name.
+MSYS_NO_PATHCONV=1
+export USERPROFILE MSYS_NO_PATHCONV
+exec "$python" -X utf8 -I "$script" "$@"
+""".encode()
+
+
 def copilot_sandbox_enabled(overlay, profile):
     """Validate the overlay even when work requires sandboxing."""
     path = overlay / "copilot/sandbox.json" if overlay else None
@@ -796,7 +821,14 @@ def plan(
             "legacy home installation has no ownership record; migrate with the private home installer and review personal MCP/services before switching to work"
         )
     for relative, source in shared_files(repo, platform, profile).items():
-        installer.file(relative, source)
+        python_hook = (
+            platform == "windows"
+            and source.startswith("claude/hooks/")
+            and source.endswith(".py")
+        )
+        installer.file(
+            relative, source, data=windows_python_hook(repo / source) if python_hook else None
+        )
     # Herdr reads %APPDATA%\herdr on Windows and ~/.config/herdr elsewhere. It
     # writes its own config from Settings, so this is always a copy, never a link,
     # and a config herdr rewrote skips only herdr instead of stopping the link.

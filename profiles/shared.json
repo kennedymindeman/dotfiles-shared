@@ -43,6 +43,8 @@
     ".claude/themes/catppuccin-mocha.json": "claude/themes/catppuccin-mocha.json"
   },
   "windows": {
+    ".claude/hooks/research-fetch.py": "claude/hooks/research-fetch.py",
+    ".claude/hooks/researcher-bash-gate.py": "claude/hooks/researcher-bash-gate.py",
     "AppData/Local/Microsoft/Windows Terminal/Fragments/dotfiles/catppuccin-mocha.json": "windows-terminal/catppuccin-mocha.json"
   },
   "darwin": {
