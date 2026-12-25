@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -1117,6 +1118,68 @@ class LinkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing WezTerm"):
             self.apply()
         self.assertEqual(len(self.snapshot()), 1)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("sh"), "needs Windows and Git Bash")
+    def test_windows_installs_a_researcher_gate_that_runs(self):
+        hooks = ("researcher-bash-gate.py", "research-fetch.py")
+        self.write(
+            self.repo / "profiles/shared.json",
+            json.dumps({
+                key: {
+                    target: source for target, source in entries.items()
+                    if target.endswith(hooks)
+                }
+                for key, entries in link.read_json(ROOT / "profiles/shared.json").items()
+            }),
+        )
+        for name in hooks:
+            (self.repo / "claude/hooks").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "claude/hooks" / name, self.repo / "claude/hooks" / name)
+        self.apply()
+        agent = (ROOT / "claude/agents/researcher.md").read_text(encoding="utf-8")
+        guard = re.search(r"^\s*command: '(.*)'$", agent, re.MULTILINE).group(1)
+        fetch = "~/.claude/hooks/research-fetch.py"
+
+        def sh(command, stdin=""):
+            return subprocess.run(
+                ["sh", "-c", command], input=stdin, env=self.env(), check=False,
+                capture_output=True, text=True, encoding="utf-8",
+            )
+
+        def gate(command):
+            return sh(guard, json.dumps(
+                {"tool_name": "Bash", "tool_input": {"command": command}}, ensure_ascii=False
+            ))
+
+        for command in (
+            f"{fetch} help",
+            f"{fetch} reddit /r/python/top.json t=day",
+            f"{fetch} get 'https://example.com/caf\u00e9?a=1&b=2'",
+        ):
+            result = gate(command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        home = str(self.home)
+        for command in (
+            "ls", "echo hi", f"{fetch} help; ls", f"{fetch} help > x", f"{fetch} $(ls)",
+            f"{home}\\.claude\\hooks\\research-fetch.py help",
+            "~/.claude/hooks/../hooks/research-fetch.py help",
+            "~/.claude/hooks/RESEARCH-FETCH.py help",
+            "~/.claude/hooks/researcher-bash-gate.py",
+            f"{fetch} get 'https://example.com/\u202egpj.exe'",
+        ):
+            result = gate(command)
+            self.assertEqual(result.returncode, 2, f"{command!r} was allowed")
+            self.assertIn("Blocked", result.stderr)
+        # An allowed command runs, with its arguments as typed.
+        self.assertIn("transcript VIDEO_ID", sh(f"{fetch} help").stdout)
+        refused = sh(f"{fetch} reddit /x/python")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("bad reddit path: '/x/python'", refused.stderr)
+        # Exit 2 blocks the call, so a checkout or Python that has gone fails closed.
+        (self.repo / "claude/hooks" / hooks[0]).unlink()
+        missing = gate(f"{fetch} help")
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("rerun link.ps1", missing.stderr)
 
     def checkout(self):
         """Make the fixture repo runnable the way users run it."""
