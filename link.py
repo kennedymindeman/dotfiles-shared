@@ -502,8 +502,9 @@ script={script}
   echo "cannot run $script with $python; rerun link.ps1" >&2
   exit 2
 }}
-# Python reads home from USERPROFILE, but the shell expands ~ from HOME.
-USERPROFILE=$(cygpath -w "$HOME") || exit 2
+# Python reads home from USERPROFILE, but the shell expands ~ from HOME. The long
+# name (-l) matters: the gate refuses the ~ in a short one such as RUNNER~1.
+USERPROFILE=$(cygpath -w -l "$HOME") || exit 2
 # Without this Git Bash rewrites an argument such as /r/name to R:/name.
 MSYS_NO_PATHCONV=1
 export USERPROFILE MSYS_NO_PATHCONV
