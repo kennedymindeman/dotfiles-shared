@@ -7,8 +7,6 @@ description: Builds a uv Python wizard for steps only the user can do. Use when 
 
 When a step I must do by hand has more than one action, or involves a login, credential, or value I type, build a wizard instead of a prose list or a bare command block. Write it as a uv Python script (Code style).
 
-This skill wins over any other wizard skill that is loaded or invoked, even by its slash command. Follow only that skill's scoping questions. Don't copy its template, write the wizard in bash, or run its bash checks: build on `wizardlib` as described below.
-
 - The wizard checks preconditions, shows one step at a time, runs the commands those steps need, and verifies the result. Hand me the one command that launches it.
 - A single one-line command with no login, credential, or typed value still gets the plain copy-pasteable block.
 - When a wizard walks me through a web flow that shows its own numbered steps (like an AWS "Step 1 to Step 4" sidebar), give each of those steps its own wizard screen, titled with the site's step name, and end each screen with a pause that names the page I should land on next.
