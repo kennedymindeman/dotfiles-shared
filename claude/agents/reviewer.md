@@ -8,6 +8,7 @@ hooks:
       hooks:
         - type: command
           command: 'h="$HOME/.claude/hooks/review-scratch-only.sh"; [ -x "$h" ] || { echo "reviewer write gate missing: $h" >&2; exit 2; }; exec "$h"'
+          onFailure: block
 skills: [subagent-rules]
 effort: high
 omitClaudeMd: true

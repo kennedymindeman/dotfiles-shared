@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -179,6 +180,297 @@ class ReviewScratchHookTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 2)
+
+
+class ReviewerAgentTests(unittest.TestCase):
+    def test_agent_hook_blocks_when_the_hook_times_out(self):
+        frontmatter = AGENT.read_text(encoding="utf-8").split("---")[1]
+        self.assertIn("onFailure: block", frontmatter)
+
+
+@unittest.skipUnless(
+    os.name == "nt" and shutil.which("jq") and shutil.which("sh"),
+    "needs Windows, Git Bash and jq",
+)
+class WindowsReviewScratchHookTests(unittest.TestCase):
+    def setUp(self):
+        # realpath: the hook refuses the short names CI has in TEMP.
+        base = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, base)
+        self.base = base
+        self.tmp = base / "Tmp"
+        self.repo = base / "repo"
+        self.home = base / "home"
+        self.findings = self.home / ".cache/review-findings"
+        for path in (self.tmp, self.repo, self.findings):
+            path.mkdir(parents=True)
+        # As the reviewer makes it, so the folder inherits its parent's access.
+        name = subprocess.run(
+            ["sh", "-c", 'basename "$(mktemp -d "$TMPDIR/claude-review-XXXXXX")"'],
+            env={**os.environ, "TMPDIR": self.tmp.as_posix()},
+            capture_output=True, check=True, text=True,
+        ).stdout.strip()
+        self.scratch = self.tmp / name
+        self.assertTrue(self.scratch.is_dir())
+
+    def write(self, path, hook=HOOK):
+        return subprocess.run(
+            ["sh", hook.as_posix()],
+            input=json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(path)}}),
+            env={
+                **os.environ,
+                "TMPDIR": self.tmp.as_posix(),
+                "HOME": self.home.as_posix(),
+            },
+            capture_output=True, check=False, encoding="utf-8", errors="replace",
+        )
+
+    def assertAllowed(self, path):
+        result = self.write(path)
+        self.assertEqual(result.returncode, 0, f"{path}: {result.stderr}")
+
+    def assertBlocked(self, path, reason):
+        result = self.write(path)
+        self.assertEqual(result.returncode, 2, f"{path} was allowed")
+        self.assertIn(f"({reason}", result.stderr)
+
+    def junction(self, link, target):
+        subprocess.run(
+            f'cmd /c mklink /J "{link}" "{target}"',
+            capture_output=True, check=True,
+        )
+
+    def raw_junction(self, link, target):
+        """Store `target` as is; mklink would rewrite it to a drive letter."""
+        import ctypes
+        from ctypes import wintypes
+
+        os.mkdir(link)
+        self.addCleanup(os.rmdir, link)
+        stored = target.encode("utf-16-le")
+        data = struct.pack("<HHHH", 0, len(stored), len(stored) + 2, 0)
+        data += stored + b"\0" * 4
+        data = struct.pack("<IHH", 0xA0000003, len(data), 0) + data
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        # GENERIC_WRITE, share all, OPEN_EXISTING, backup semantics + open the link.
+        handle = wintypes.HANDLE(
+            kernel.CreateFileW(str(link), 0x40000000, 7, None, 3, 0x02200000, None)
+        )
+        done = kernel.DeviceIoControl(  # FSCTL_SET_REPARSE_POINT
+            handle, 0x900A4, data, len(data), None, 0,
+            ctypes.byref(wintypes.DWORD()), None,
+        )
+        error = ctypes.get_last_error()
+        kernel.CloseHandle(handle)
+        if not done:
+            raise ctypes.WinError(error)
+
+    def assertCannotEscape(self, path, reason):
+        """Write as Windows would if the hook allows it, to prove the escape."""
+        before = {p: p.read_text() for p in self.repo.iterdir()}
+        result = self.write(path)
+        if result.returncode == 0:
+            Path(path).write_text("escaped\n")
+            after = {p: p.read_text() for p in self.repo.iterdir()}
+            self.assertEqual(after, before, f"{path!a} was allowed and landed outside")
+        self.assertEqual(result.returncode, 2, f"{path!a} was allowed")
+        self.assertIn(f"({reason}", result.stderr)
+
+    def test_blocks_junctions_git_bash_misreads(self):
+        import ctypes
+
+        volume = ctypes.create_unicode_buffer(80)
+        self.assertTrue(
+            ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(
+                self.repo.anchor, volume, 80
+            )
+        )
+        rest = str(self.repo)[3:]
+        for name, target in (
+            ("volume", "\\??\\" + volume.value[4:] + rest),
+            ("globalroot", f"\\??\\GLOBALROOT\\DosDevices\\{self.repo}"),
+        ):
+            with self.subTest(name):
+                self.raw_junction(self.scratch / name, target)
+                self.assertCannotEscape(self.scratch / name / "a.py", "link in the path")
+                self.assertCannotEscape(self.scratch / name / "new/a.py", "link in the path")
+
+    def test_blocks_links_with_names_too_long_for_git_bash(self):
+        # 258 UTF-8 bytes each. The one ending in ; also checks that Git Bash does
+        # not rewrite the path as a list on its way to PowerShell.
+        for name in ("\u4e2d" * 86, "\u4e2d" * 85 + "aa;"):
+            with self.subTest(name[-1:]):
+                self.junction(self.scratch / name, self.repo)
+                self.assertCannotEscape(self.scratch / name / "a.py", "name over 255 bytes")
+        target = self.repo / "app.py"
+        target.write_text("x\n")
+        name = "\u4e2d" * 85 + "\u4e2e"
+        os.link(target, self.scratch / name)
+        self.assertCannotEscape(self.scratch / name, "name over 255 bytes")
+        self.assertAllowed(self.scratch / ("\u4e2d" * 60) / "a.py")
+
+    def test_blocks_names_that_may_be_tidied_into_a_link(self):
+        target = self.repo / "app.py"
+        target.write_text("x\n")
+        os.link(target, self.scratch / "linked.py")
+        self.assertBlocked(f"{self.scratch}\\linked.py\t", "not a path like")
+        self.assertBlocked(f"{self.scratch}\\linked.py\n", "not a path like")
+        self.assertBlocked(f"{self.scratch}\\linked.py ", "name ends in a dot or space")
+        self.assertBlocked(f"{self.scratch}\\linked.py\u00a0", "name ends in a space")
+        # e plus an accent, half a surrogate pair, and what jq may turn that into.
+        self.junction(self.scratch / "\u00e9", self.repo)
+        self.assertBlocked(self.scratch / "e\u0301/a.py", "unusual Unicode")
+        self.assertBlocked(self.scratch / "\ud800/a.py", "")  # jq versions differ
+        self.assertBlocked(self.scratch / "\ufffd/a.py", "unusual Unicode")
+
+    def test_blocks_device_names(self):
+        for name in ("NUL", "con", "COM1.txt", "lpt9", "COM\u00b9", "NUL .txt", "CONOUT$"):
+            self.assertBlocked(self.scratch / name, "device name")
+        self.assertBlocked(self.scratch / "AUX/a.py", "device name")
+        self.assertAllowed(self.scratch / "console.py")
+
+    def test_blocks_very_long_and_deep_paths_quickly(self):
+        self.assertBlocked(f"{self.repo}\\n" + "\\a" * 600 + "\\f", "path too long")
+        self.assertBlocked(f"{self.scratch}\\n" + "\\a" * 33, "more than 32 folders")
+        self.assertBlocked(self.scratch / ("a" * 200) / "b.py", "path over 259")
+        self.assertAllowed(f"{self.scratch}\\n" + "\\a" * 15)
+
+    def test_allows_the_scratch_and_findings_folders(self):
+        for path in (
+            self.scratch / "probe.py",
+            self.scratch / "new/nested/probe.py",
+            self.scratch / "probe..py",
+            self.scratch / "a name.py",
+            self.scratch / "caf\u00e9;/a.py",
+            self.findings / "repo-pr3-abc1234-blind.md",
+        ):
+            self.assertAllowed(path)
+            self.assertAllowed(path.as_posix())
+        existing = self.findings / "repo-pr3-abc1234-red-team.md"
+        existing.write_text("findings\n")
+        self.assertAllowed(existing)
+        drive, rest = os.path.splitdrive(self.scratch / "probe.py")
+        self.assertAllowed(drive.lower() + rest)
+
+    def test_blocks_everything_else(self):
+        outside = "outside the scratch dir"
+        self.assertBlocked(self.repo / "app.py", outside)
+        self.assertBlocked(self.repo / "README.md", outside)
+        self.assertBlocked(self.tmp / "app.py", outside)
+        self.assertBlocked(self.tmp / "claude-review-", outside)
+        self.assertBlocked(self.home / ".cache/a.md", outside)
+        self.assertBlocked(self.findings / "probe.py", outside)
+        self.assertBlocked(self.findings / "sub/a.md", outside)
+        self.assertBlocked(self.scratch, "target is a directory")
+
+    def test_blocks_parent_steps(self):
+        for part in ("..", ".", "...", ".. ", "sub."):
+            for sep in "\\/":
+                self.assertBlocked(
+                    str(self.scratch).replace("\\", sep) + f"{sep}{part}{sep}app.py",
+                    "name ends in a dot or space",
+                )
+        self.assertBlocked(f"{self.findings}\\..\\a.md", "name ends in a dot or space")
+
+    def test_blocks_mixed_slashes(self):
+        self.assertBlocked(f"{self.scratch}/probe.py", "mixed slashes")
+        self.assertBlocked(f"{self.scratch}\\../..\\repo/app.py", "mixed slashes")
+
+    def test_blocks_different_letter_case(self):
+        reason = "spelled differently"
+        self.assertBlocked(self.base / "tMP" / self.scratch.name / "a.py", reason)
+        self.assertBlocked(self.tmp / self.scratch.name.upper() / "a.py", "outside")
+        planted = self.tmp / "claude-review-AbCdEf"
+        planted.mkdir()
+        self.assertAllowed(planted / "a.py")
+        self.assertBlocked(self.tmp / "claude-review-aBcDeF/a.py", "scratch dir not owned")
+        self.assertBlocked(self.home / ".CACHE/review-findings/a.md", "")
+        self.assertBlocked(self.home / ".cache/REVIEW-findings/a.md", "")
+        self.assertBlocked(self.base / "REPO/app.py", reason)
+
+    def test_blocks_paths_not_on_a_drive(self):
+        posix = subprocess.run(
+            ["cygpath", "-u", str(self.scratch)], capture_output=True, check=True, text=True
+        ).stdout.strip()
+        rest = str(self.scratch)[2:]
+        for path in (
+            f"{posix}/a.py",
+            f"\\\\localhost\\{self.scratch.drive[0]}$" + rest + "\\a.py",
+            f"\\\\?\\{self.scratch}\\a.py",
+            rest + "\\a.py",
+            f"{self.scratch.name}\\a.py",
+            f"{self.scratch.drive}{self.scratch.name}\\a.py",
+            "",
+        ):
+            self.assertBlocked(path, "not a path like")
+
+    def test_blocks_hidden_streams(self):
+        self.assertBlocked(f"{self.scratch}\\a.py:hidden", "colon in a name")
+
+    def test_blocks_links_out_of_the_folder(self):
+        self.junction(self.scratch / "out", self.repo)
+        self.assertBlocked(self.scratch / "out/app.py", "spelled differently")
+        self.junction(self.tmp / "claude-review-planted", self.repo)
+        self.assertBlocked(self.tmp / "claude-review-planted/app.py", "spelled differently")
+        self.junction(self.scratch / "a.py", self.repo)
+        self.assertBlocked(self.scratch / "a.py", "target is a symlink")
+
+    def test_blocks_links_into_the_folder(self):
+        self.junction(self.repo / "in", self.scratch)
+        self.assertBlocked(self.repo / "in/app.py", "spelled differently")
+
+    def test_blocks_a_file_symlink(self):
+        try:
+            (self.scratch / "a.py").symlink_to(self.repo / "app.py")
+        except OSError:
+            self.skipTest("this account may not create symlinks")
+        self.assertBlocked(self.scratch / "a.py", "target is a symlink")
+
+    def test_blocks_a_findings_folder_that_links_elsewhere(self):
+        self.findings.rmdir()
+        self.junction(self.findings, self.repo)
+        self.assertBlocked(self.findings / "a.md", "spelled differently")
+        self.assertBlocked(self.repo / "a.md", "outside the scratch dir")
+
+    def test_blocks_hardlinks(self):
+        target = self.repo / "app.py"
+        target.write_text("x\n")
+        os.link(target, self.scratch / "linked.py")
+        self.assertBlocked(self.scratch / "linked.py", "target has another hard link")
+        os.link(target, self.findings / "linked.md")
+        self.assertBlocked(self.findings / "linked.md", "target has another hard link")
+
+    def test_blocks_folders_open_to_every_user(self):
+        # Everyone, Authenticated Users, Users: by SID, since names are translated.
+        for sid in ("S-1-1-0", "S-1-5-11", "S-1-5-32-545"):
+            for folder, name in ((self.scratch, "a.py"), (self.findings, "a.md")):
+                with self.subTest(sid=sid, folder=folder.name):
+                    self.assertAllowed(folder / name)
+                    subprocess.run(
+                        ["icacls", str(folder), "/grant", f"*{sid}:(OI)(CI)M"],
+                        capture_output=True, check=True,
+                    )
+                    result = self.write(folder / name)
+                    self.assertEqual(result.returncode, 2, "shared folder was allowed")
+                    subprocess.run(
+                        ["icacls", str(folder), "/remove:g", f"*{sid}"],
+                        capture_output=True, check=True,
+                    )
+
+    def test_blocks_when_a_check_cannot_run(self):
+        text = HOOK.read_text(encoding="utf-8")
+        existing = self.scratch / "a.py"
+        existing.write_text("x\n")
+        self.assertAllowed(existing)
+        broken = self.base / "hook.sh"
+        for tool in ("powershell.exe", "fsutil.exe"):
+            with self.subTest(tool):
+                self.assertIn(tool, text)
+                broken.write_text(
+                    text.replace(tool, "missing.exe"), encoding="utf-8", newline="\n"
+                )
+                self.assertEqual(self.write(existing, broken).returncode, 2)
 
 
 if __name__ == "__main__":
