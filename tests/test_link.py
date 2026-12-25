@@ -1410,7 +1410,15 @@ class LinkTests(unittest.TestCase):
         self.assertIn("relink failed", result.stderr)
         self.assertIn("Use small changes.", (self.repo / "agents/core.md").read_text())
 
-    @unittest.skipIf(os.name == "nt", "the Claude hooks are installed on Unix only")
+    def test_reviewer_write_gate_is_installed_on_every_platform(self):
+        # The reviewer agent, installed everywhere, refuses writes without it.
+        for platform in ("windows", "linux", "darwin"):
+            self.assertIn(
+                ".claude/hooks/review-scratch-only.sh",
+                link.configured_files(ROOT, platform),
+            )
+
+    @unittest.skipIf(os.name == "nt", "most Claude hooks are installed on Unix only")
     def test_session_start_reports_stale_claude_rules(self):
         self.checkout()
         self.write(

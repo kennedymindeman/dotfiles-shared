@@ -15,6 +15,7 @@
     ".claude/agents/general-purpose.md": "claude/agents/general-purpose.md",
     ".claude/agents/gmail.md": "claude/agents/gmail.md",
     ".claude/agents/researcher.md": "claude/agents/researcher.md",
+    ".claude/hooks/review-scratch-only.sh": "claude/hooks/review-scratch-only.sh",
     ".claude/skills/wizards/SKILL.md": "claude/skills/wizards/SKILL.md",
     ".codex/skills/wizards/SKILL.md": "claude/skills/wizards/SKILL.md",
     ".copilot/skills/wizards/SKILL.md": "claude/skills/wizards/SKILL.md",
@@ -37,7 +38,6 @@
     ".claude/hooks/pr-merge-gate.sh": "claude/hooks/pr-merge-gate.sh",
     ".claude/hooks/research-fetch.py": "claude/hooks/research-fetch.py",
     ".claude/hooks/researcher-bash-gate.py": "claude/hooks/researcher-bash-gate.py",
-    ".claude/hooks/review-scratch-only.sh": "claude/hooks/review-scratch-only.sh",
     ".claude/hooks/skill-ascii.py": "claude/hooks/skill-ascii.py",
     ".claude/hooks/uv-python.py": "claude/hooks/uv-python.py",
     ".claude/themes/catppuccin-mocha.json": "claude/themes/catppuccin-mocha.json"
