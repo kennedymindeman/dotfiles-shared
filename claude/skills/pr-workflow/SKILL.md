@@ -1,7 +1,10 @@
 ---
 name: pr-workflow
-description: Pull request authoring and code review rules. Use when writing a PR title or body, deciding whether to split a diff into stacked PRs, dispatching reviewers for a diff or PR, or writing a build brief for work where a client and a server both hold the same state.
+description: Pull request authoring and code review rules. Use when starting a big coding job, writing a PR title or body, deciding whether to split a diff into stacked PRs, dispatching reviewers for a diff or PR, or writing a build brief for work where a client and a server both hold the same state.
 ---
+
+# Splitting a big job
+Before starting a big job, split it into small commits that each do one thing and pass the tests on their own. The review brief tells the reviewer to check them one commit at a time. Don't wait for the owner between commits.
 
 # PR authoring
 Title: a standalone imperative sentence. Body: open with exactly 3 plain lines: what merging does, what breaks if it's wrong, and how to undo it. When the change is hard to judge from text, add one `Explainer: <url>` line after them. Put the rest in a `<details>` fold: why (issue link + problem), caveats and intentional exclusions, what as short bullets, then a `## Validation` section (commands + results) on every code PR. Teach what the diff can't; never re-narrate the diff or how you produced it; keep it shorter than the diff on small changes. Past ~200 lines, add a "start reading at" pointer. Prefer stacked single-purpose PRs. Before opening a PR, list the separate concerns in the diff. If there is more than one, split them into stacked PRs or say in the body why they belong together. Never use a line-count limit or a blocking size check to decide whether to split a PR; the self-review limit below only picks the review lane.
