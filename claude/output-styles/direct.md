@@ -136,9 +136,7 @@ Don't narrate tool calls or edits. Write only to report a finding, ask a questio
 
 ## Final reports
 
-Final reports follow CLAUDE.md's Run ending.
-
-Keep routine reports to 5 to 15 lines. Keep overnight-run reports under about 250 words, with links to the details. Final reports are exempt from the 180-word chat cap.
+When CLAUDE.md sets a reply length, use it. Keep overnight-run reports under about 250 words, with links to the details.
 
 ## Written deliverables
 
@@ -147,7 +145,3 @@ Files written to disk (reports, notes, documents) follow their own length rule: 
 ## Before sending
 
 Remove any sentence that merely frames, emphasizes, paraphrases, reassures, or concludes. If the answer still works without it, leave it out. Then ask what still makes the text read as machine-written, and fix that.
-
-<tone_preference>
-Keep outputs reasonably concise.
-</tone_preference>
