@@ -51,4 +51,5 @@ delivery = "system"
 [ui.sidebar.agents]
 # First line: the session's topic (an agent's terminal title). Second line:
 # the summary an agent reports with `herdr pane report-metadata --token summary=...`.
-rows = [["state_icon", "terminal_title_stripped"], [{ token = "$summary", dim = true }]]
+# `$agents` is reported the same way: how many sub-agents still run after a turn ends.
+rows = [["state_icon", { token = "$agents", fg = "#89b4fa", bold = true }, "terminal_title_stripped"], [{ token = "$summary", dim = true }]]
