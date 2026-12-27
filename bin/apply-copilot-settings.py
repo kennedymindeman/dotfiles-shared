@@ -5,8 +5,11 @@ import argparse
 import json
 import os
 import re
+import socket
 import stat
+import sys
 import tempfile
+import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
@@ -79,19 +82,40 @@ def merge_unique(existing, additions):
     return list(dict.fromkeys([*existing, *additions]))
 
 
+def expand_home(item, home, platform):
+    if item == "~" or item.startswith("~/"):
+        return home_path(home, item[2:], platform)
+    return item
+
+
+def spellings(path, platform):
+    """Return the path and, when this computer can follow links in it, its target."""
+    if (platform == "windows") == (os.name == "nt") and os.path.isabs(path):
+        return [path, os.path.realpath(path)]
+    return [path]
+
+
 def writable_path(item, home, platform, label):
     """Expand ~ and return an absolute path that means what it spells."""
     path_class = PureWindowsPath if platform == "windows" else PurePosixPath
-    if item == "~" or item.startswith("~/"):
-        item = home_path(home, item[2:] or ".", platform)
+    item = expand_home(item, home, platform)
     path = path_class(item)
     if not path.is_absolute() or ".." in path.parts or "\0" in item:
         raise ValueError(f"{label} entry must be an absolute path without ..: {item!r}")
     if platform == "windows":
         # Other spellings of a local folder that a comparison by name would miss.
-        if re.match(r"\\\\([?.]\\|[^\\]+\\([a-z]|admin)\$)", str(path), re.IGNORECASE) or any(
-            part.endswith((".", " ")) or ":" in part for part in path.parts[1:]
-        ):
+        own_names = "|".join(
+            re.escape(name)
+            for name in (socket.gethostname(), os.environ.get("COMPUTERNAME", "localhost"))
+        )
+        this_computer = (
+            rf"(localhost|127\.[\d.]+|::1|--1\.ipv6-literal\.net|({own_names})(\.[^\\]+)?)\.?"
+        )
+        if re.match(
+            rf"\\\\([?.]\\|[^\\]+\\([a-z]|admin)\$|{this_computer}\\)",
+            str(path),
+            re.IGNORECASE,
+        ) or any(part.endswith((".", " ")) or ":" in part for part in path.parts[1:]):
             raise ValueError(f"{label} entry must be a plain Windows path: {item!r}")
     elif path.parts[0] == "//":
         path = PurePosixPath("/", *path.parts[1:])
@@ -99,19 +123,29 @@ def writable_path(item, home, platform, label):
 
 
 def check_writable_path(path, denied_paths, platform, label):
-    """Refuse a drive root and any path that overlaps a protected one."""
+    """Refuse a whole drive and any path that overlaps a protected one."""
     path_class = PureWindowsPath if platform == "windows" else PurePosixPath
-    native = (platform == "windows") == (os.name == "nt")
 
     def forms(value):
-        values = [value]
-        if native and path_class(value).is_absolute():
-            values.append(os.path.realpath(value))
-        # macOS ignores case too, so compare that way everywhere.
-        return {path_class(item.casefold()) for item in values}
+        # macOS ignores case and Unicode composition, so compare that way everywhere.
+        return {
+            path_class(unicodedata.normalize("NFC", item).casefold())
+            for item in spellings(value, platform)
+        }
+
+    def whole_drive(item):
+        if item == item.parent:
+            return True
+        # /System/Volumes holds second names for folders that links don't reveal.
+        return sys.platform == "darwin" and (
+            item.is_relative_to("/system/volumes")
+            or (item.is_relative_to("/volumes") and len(item.parts) <= 3)
+        )
 
     candidates = forms(path)
-    if any(item == item.parent for item in candidates):
+    if any(whole_drive(item) for item in candidates) or (
+        platform != "windows" and any(map(os.path.ismount, spellings(path, platform)))
+    ):
         raise ValueError(f"{label} entry is a whole drive or share: {path}")
     for denied in denied_paths:
         for secret in forms(denied):
@@ -120,35 +154,6 @@ def check_writable_path(path, denied_paths, platform, label):
                 for item in candidates
             ):
                 raise ValueError(f"{label} entry {path} overlaps protected path {denied}")
-
-
-def claim_writable_paths(settings, previous, wanted, platform):
-    """Drop previously added paths that are no longer wanted. Return the wanted
-    paths that are the installer's to remove later, not ones the user already had."""
-    if not previous and not wanted:
-        return []
-    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
-    sandbox = require_object(settings, "sandbox", "sandbox")
-    user_policy = require_object(sandbox, "userPolicy", "sandbox.userPolicy")
-    filesystem = require_object(
-        user_policy, "filesystem", "sandbox.userPolicy.filesystem"
-    )
-    current = require_string_list(
-        filesystem, "readwritePaths", "sandbox.userPolicy.filesystem.readwritePaths"
-    )
-    ours = {path_class(path) for path in previous}
-    present = {path_class(path) for path in current}
-    stale = ours - {path_class(path) for path in wanted}
-    filesystem["readwritePaths"] = [
-        path for path in current if path_class(path) not in stale
-    ]
-    if not filesystem["readwritePaths"]:
-        del filesystem["readwritePaths"]
-    return [
-        path
-        for path in wanted
-        if path_class(path) in ours or path_class(path) not in present
-    ]
 
 
 def build_settings(
@@ -161,7 +166,9 @@ def build_settings(
     sensitive_paths=(),
     sandbox_mcp_servers=False,
     sandbox_options=None,
+    added_paths=(),
 ):
+    """Return updated settings. added_paths are writable paths an earlier link added."""
     if not isinstance(existing, dict):
         raise ValueError("Copilot settings must be a JSON object")
     if not isinstance(subagents, dict) or any(
@@ -261,29 +268,35 @@ def build_settings(
     for path in sandbox_options.get("readwritePaths", ()):
         check_writable_path(
             path,
-            # Copilot's own folder holds its settings, hooks and tool servers. A
-            # command that can write there can switch its own sandbox off.
+            # Copilot's own folders hold its settings, hooks, tool servers and, on
+            # Windows, its program. A command that can write there can switch its own
+            # sandbox off. The installer's folder records which paths to take back.
             [
-                *filesystem["deniedPaths"],
+                *[expand_home(item, home, platform) for item in filesystem["deniedPaths"]],
                 str(copilot_home_path),
                 home_path(home, ".copilot", platform),
+                home_path(home, ".config/dotfiles", platform),
+                *(
+                    [home_path(home, "AppData/Local/copilot", platform)]
+                    if platform == "windows"
+                    else []
+                ),
             ],
             platform,
             f"{sandbox_options['source']} readwritePaths",
         )
-    if loosen.get("readwritePaths"):
+    wanted = loosen.get("readwritePaths", [])
+    if wanted or added_paths:
         writable = require_string_list(
             filesystem, "readwritePaths", "sandbox.userPolicy.filesystem.readwritePaths"
         )
-        present = {path_class(path) for path in writable}
+        ours = {path_class(path) for path in (*added_paths, *wanted)}
         filesystem["readwritePaths"] = [
-            *writable,
-            *[
-                path
-                for path in loosen["readwritePaths"]
-                if path_class(path) not in present
-            ],
+            *[path for path in writable if path_class(path) not in ours],
+            *wanted,
         ]
+        if not filesystem["readwritePaths"]:
+            del filesystem["readwritePaths"]
 
     network = require_object(user_policy, "network", "sandbox.userPolicy.network")
     if not isinstance(network.setdefault("allowOutbound", True), bool):
@@ -301,7 +314,7 @@ def load_json(path, label):
     try:
         with path.open(encoding="utf-8-sig") as stream:
             return json.load(stream)
-    except json.JSONDecodeError as error:
+    except ValueError as error:
         raise ValueError(f"{label} is not valid JSON: {error}") from error
 
 
@@ -330,7 +343,7 @@ def load_sensitive(path):
 
 
 def load_sandbox(path, home, platform):
-    """Return an overlay's sandbox switches and expanded writable paths."""
+    """Return an overlay's sandbox switches and writable paths, with link targets."""
     data = load_json(path, str(path)) if path.exists() else {}
     if not isinstance(data, dict):
         raise ValueError(f"{path} must be an object")
@@ -343,9 +356,14 @@ def load_sandbox(path, home, platform):
     label = f"{path} readwritePaths"
     if not isinstance(paths, list) or any(not isinstance(item, str) for item in paths):
         raise TypeError(f"{label} must be an array of paths")
-    options["readwritePaths"] = merge_unique(
-        [], [writable_path(item, home, platform, label) for item in paths]
-    )
+    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
+    # Copilot's own dialog saves a link and its target, so grant both.
+    granted = [
+        writable_path(spelling, home, platform, label)
+        for item in paths
+        for spelling in spellings(writable_path(item, home, platform, label), platform)
+    ]
+    options["readwritePaths"] = list({path_class(path): path for path in granted}.values())
     return options
 
 

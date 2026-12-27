@@ -132,19 +132,33 @@ real work. Each is closed by default. Add only the keys you need:
   unless managed policy forbids it.
 - `readwritePaths` lets sandboxed commands change and delete everything in those
   folders. If one holds code that later runs outside the sandbox, such as the
-  overlay itself, a command can use it to get out.
+  overlay itself, a command can use it to get out. Don't list a folder inside
+  another writable folder, because a command could replace it with a link to
+  somewhere else. A folder reached through a link is added with its target.
 
 Paths must be absolute or start with `~/`, without `..`. Linking refuses a path
 that equals, contains or lies inside a denied path, including those from
 `copilot/sensitive.json` and any you denied in Copilot. That rules out the home
 folder, its parents and `~/.config`, because each holds a denied path. It also
-refuses Copilot's own folder and everything in it, where a command could change
-its own sandbox settings, and a whole drive or network share. List the narrower
-folder you need instead. Links are followed for this check.
+refuses:
+
+- Copilot's own folder and, on Windows, its program folder
+  `~/AppData/Local/copilot`, and everything in them, where a command could
+  change its own sandbox
+- `~/.config/dotfiles` and everything in it, where the linker keeps its records
+- a whole drive or network share, including any mount point on macOS and Linux
+- shares on this computer, such as `\\localhost\team`; use the local path
+
+List the narrower folder you need instead. Links are followed for this check.
 
 The keys apply only while the sandbox is on. Work keeps it on whatever `enabled`
-says. Remove a key and relink to close its gap again. Linking removes only the
-paths it added and keeps those you added in Copilot.
+says. Remove a key and relink to close its gap again. Every path the overlay
+lists belongs to the linker, even one you had already added in Copilot, so
+removing it from the overlay removes it from Copilot too. Other paths you added
+in Copilot stay. The linker records its paths in
+`~/.config/dotfiles/copilot-writable-paths.json`. If that file is lost after a
+path has left the overlay but before you relink, the path stays in Copilot until
+you remove it there.
 
 `bin/apply-copilot-settings.py` run by itself takes the file with
 `--sandbox-config` and needs `--sandbox-enabled true` for the keys to apply. It

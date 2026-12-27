@@ -5,10 +5,14 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import subprocess
+import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
     "apply_copilot_settings",
@@ -267,20 +271,20 @@ class CopilotSettingsTests(unittest.TestCase):
                 self.assertEqual(self.settings.read_bytes(), expected)
                 self.settings.unlink()
 
-    def test_writable_paths_keep_the_users_own_and_do_not_repeat(self):
+    def test_writable_paths_keep_the_users_other_ones_and_do_not_repeat(self):
         self.settings.parent.mkdir()
-        for platform, home, own, same in (
-            ("unix", "/Users/tester", "/srv/own", "/srv/own/"),
-            ("windows", r"C:\Users\tester", r"D:\Own", "d:/own"),
+        for platform, home, own, listed, same in (
+            ("unix", "/Users/tester", "/srv/own", "/srv/listed/", "/srv/listed"),
+            ("windows", r"C:\Users\tester", r"D:\Own", r"D:\Listed", r"d:\listed"),
         ):
             self.settings.write_text(json.dumps(
-                {"sandbox": {"userPolicy": {"filesystem": {"readwritePaths": [own]}}}}
+                {"sandbox": {"userPolicy": {"filesystem": {"readwritePaths": [listed, own]}}}}
             ), encoding="utf-8")
             for _ in range(2):
                 sandbox = self.loosen(platform, home, {"readwritePaths": [same, "~/scratch"]})
                 self.assertEqual(
                     sandbox["userPolicy"]["filesystem"]["readwritePaths"],
-                    [own, settings_module.home_path(home, "scratch", platform)],
+                    [own, same, settings_module.home_path(home, "scratch", platform)],
                 )
 
     def test_rejects_invalid_sandbox_file(self):
@@ -306,7 +310,8 @@ class CopilotSettingsTests(unittest.TestCase):
         sensitive.write_text('{"paths": ["vault/example"]}', encoding="utf-8")
         shared = ["~", "~/", "~/.ssh", "~/.SSH", "~/.ssh/keys", "~/.config", "~/.copilot",
                   "~/.copilot/settings.json", "~/.copilot/hooks",
-                  "~/.config/gh/x", "~/vault", "~/vault/example/x"]
+                  "~/.config/gh/x", "~/.config/dotfiles", "~/.config/dotfiles/backups",
+                  "~/vault", "~/vault/example/x"]
         cases = {
             "unix": ["/", "//", "/Users", "/Users/tester", "//Users/tester/.ssh",
                      "~/Library/Application Support", "/managed", "/managed/copilot/logs/x",
@@ -316,7 +321,12 @@ class CopilotSettingsTests(unittest.TestCase):
                         r"\\.\C:\Users\tester\.ssh", r"\\localhost\C$\Users\tester\.ssh",
                         "~/.ssh.", "~/.ssh ", "~/.ssh::$DATA", "C:scratch", "/scratch",
                         "E:/managed", "E:/managed/copilot/logs/x",
-                        "E:/managed/copilot/settings.json"],
+                        "E:/managed/copilot/settings.json", "~/AppData/Local/copilot/pkg",
+                        r"\\localhost\Users\tester\.ssh", r"\\LOCALHOST.\team\x",
+                        r"\\127.0.0.1\team\x", r"\\::1\team\x",
+                        r"\\--1.ipv6-literal.net\team\x",
+                        rf"\\{socket.gethostname()}\team\x",
+                        rf"\\{socket.gethostname()}.example.com\team\x"],
         }
         for platform, home in self.HOMES:
             managed = "/managed/copilot" if platform == "unix" else r"E:\managed\copilot"
@@ -330,23 +340,75 @@ class CopilotSettingsTests(unittest.TestCase):
                     self.assertIn(f"{self.root / 'sandbox.json'} readwritePaths", error)
                     self.assertFalse(self.settings.exists())
 
-    def test_rejects_writable_link_to_a_secret(self):
-        home = self.root / "user"
-        (home / ".ssh").mkdir(parents=True)
-        link = home / "keys"
+    NATIVE = "windows" if os.name == "nt" else "unix"
+
+    def directory_link(self, link, target):
         if os.name == "nt":
             result = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link), str(home / ".ssh")],
-                capture_output=True,
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True
             )
             if result.returncode:
                 self.skipTest("junction creation is unavailable")
         else:
-            link.symlink_to(home / ".ssh", target_is_directory=True)
-        error = self.loosen(
-            "windows" if os.name == "nt" else "unix", str(home), {"readwritePaths": ["~/keys"]}
-        )
+            link.symlink_to(target, target_is_directory=True)
+
+    def test_rejects_writable_link_to_a_secret(self):
+        home = self.root / "user"
+        (home / ".ssh").mkdir(parents=True)
+        self.directory_link(home / "keys", home / ".ssh")
+        error = self.loosen(self.NATIVE, str(home), {"readwritePaths": ["~/keys"]})
         self.assertIn("overlaps protected path", error)
+
+    def test_writable_link_is_granted_with_its_target(self):
+        home = self.root.resolve() / "user"
+        (home / "real").mkdir(parents=True)
+        self.directory_link(home / "alias", home / "real")
+        sandbox = self.loosen(self.NATIVE, str(home), {"readwritePaths": ["~/alias/new"]})
+        self.assertEqual(
+            sandbox["userPolicy"]["filesystem"]["readwritePaths"],
+            [str(home / "alias/new"), str(home / "real/new")],
+        )
+
+    def test_rejects_other_unicode_spelling_of_a_protected_path(self):
+        for platform, home in self.HOMES:
+            home += "\u00e9"
+            path = unicodedata.normalize("NFD", settings_module.home_path(home, ".ssh", platform))
+            with self.subTest(platform=platform):
+                error = self.loosen(platform, home, {"readwritePaths": [path]})
+                self.assertIn("overlaps protected path", error)
+
+    def test_rejects_path_the_user_denied_from_the_home_folder(self):
+        self.settings.parent.mkdir()
+        self.settings.write_text(json.dumps(
+            {"sandbox": {"userPolicy": {"filesystem": {"deniedPaths": ["~/private"]}}}}
+        ), encoding="utf-8")
+        for platform, home in self.HOMES:
+            with self.subTest(platform=platform):
+                error = self.loosen(platform, home, {"readwritePaths": ["~/private/x"]})
+                self.assertIn("overlaps protected path", error)
+
+    def test_rejects_macos_volumes(self):
+        with patch.object(sys, "platform", "darwin"):
+            for path in ("/Volumes", "/volumes/Backup", "/Volumes/Backup/", "/System/Volumes",
+                         "/System/Volumes/Data", "/System/Volumes/Data/Users/tester/scratch"):
+                with self.subTest(path=path):
+                    error = self.loosen("unix", "/Users/tester", {"readwritePaths": [path]})
+                    self.assertIn("whole drive or share", error)
+            self.assertIsInstance(
+                self.loosen("unix", "/Users/tester", {"readwritePaths": ["/Volumes/Backup/team"]}),
+                dict,
+            )
+
+    @unittest.skipIf(os.name == "nt", "Windows drives are refused by name")
+    def test_rejects_mount_points(self):
+        error = self.loosen("unix", "/Users/tester", {"readwritePaths": ["/dev"]})
+        self.assertIn("whole drive or share", error)
+
+    def test_names_a_file_in_the_wrong_encoding(self):
+        config = self.root / "sandbox.json"
+        config.write_bytes("{}".encode("utf-16"))
+        with self.assertRaisesRegex(ValueError, "sandbox.json"):
+            settings_module.load_sandbox(config, "/Users/tester", "unix")
 
     def test_disables_sandbox_on_unsupported_windows(self):
         result = self.apply(

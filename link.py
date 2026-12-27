@@ -18,6 +18,7 @@ from pathlib import Path
 from dotfiles_profile import resolve_profile
 
 HOOK_MARK = "dotfiles:relink-hook"
+ADDED_PATHS = ".config/dotfiles/copilot-writable-paths.json"
 
 
 def digest(data):
@@ -38,9 +39,12 @@ def headings(text):
 
 
 def read_json(path, default=None):
-    if not path.exists():
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, NotADirectoryError):
         return default
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as error:
+        raise ValueError(f"{path} is not valid JSON: {error}") from error
 
 
 def atomic_write(path, data):
@@ -107,6 +111,8 @@ class Installer:
                 "COPILOT_HOME changed since the previous install; review the old "
                 f"managed configuration at {previous_copilot_home} before relinking"
             )
+        self.added_path = self.target(ADDED_PATHS)
+        self.added = self.read_added()
         self.records = {}
         self.changes = []
         self.legacy = (
@@ -114,6 +120,28 @@ class Installer:
             if overlay and profile == "home"
             else {}
         )
+
+    def read_added(self):
+        """Return the writable paths that links have added to Copilot's settings."""
+        try:
+            paths = read_json(self.added_path, [])
+            if not isinstance(paths, list) or any(
+                not isinstance(path, str) for path in paths
+            ):
+                raise ValueError(f"{self.added_path} must be a list of paths")
+        except ValueError as error:
+            raise ValueError(
+                f"{error}. It records the writable paths linking added to Copilot. "
+                f"Remove any you no longer want from readwritePaths in "
+                f"{self.copilot_home / 'settings.json'}, delete the record and link again"
+            ) from error
+        return paths
+
+    def write_added(self, paths):
+        if paths:
+            atomic_write(self.added_path, (json.dumps(paths, indent=2) + "\n").encode())
+        else:
+            self.added_path.unlink(missing_ok=True)
 
     def target(self, relative):
         relative_path = Path(relative)
@@ -159,7 +187,7 @@ class Installer:
         path = self.target(relative)
         for name in (
             ".dotfiles-env", ".config/dotfiles/state.json", ".copilot/settings.json",
-            ".config/dotfiles/backups", *self.records,
+            ".config/dotfiles/backups", ADDED_PATHS, *self.records,
         ):
             configured = self.target(name)
             if path == configured or path in configured.parents or configured in path.parents:
@@ -384,6 +412,7 @@ class Installer:
             *(item[0] for item in self.changes),
             ".config/dotfiles/state.json",
             ".dotfiles-env",
+            ADDED_PATHS,
         ]:
             path = self.target(relative)
             if (
@@ -416,16 +445,11 @@ class Installer:
             print(f"remove: {path}")
         if dry_run:
             return
-        previous = self.old.get("copilot_sandbox_paths", [])
-        if set(self.sandbox_paths) - set(previous):
-            # Claim new paths first: a run cut off after writing the settings would
-            # otherwise leave paths that look like the user's own.
-            claimed = {
-                **self.old, "copilot_sandbox_paths": [*previous, *self.sandbox_paths]
-            }
-            atomic_write(
-                self.state_path, (json.dumps(claimed, indent=2) + "\n").encode()
-            )
+        # Record paths before the settings change: a run cut off in between would
+        # otherwise leave paths that look like the user's own.
+        added = list(dict.fromkeys([*self.added, *self.read_added(), *self.sandbox_paths]))
+        if added:
+            self.write_added(added)
         backup = None
         for relative, action, value in self.changes:
             path = self.target(relative)
@@ -466,12 +490,24 @@ class Installer:
             "copilot_subagents": self.subagents,
             "hooks": {name: digest(text.encode()) for name, text in self.hooks.items()},
         }
-        if self.sandbox_paths:
-            state["copilot_sandbox_paths"] = self.sandbox_paths
         if self.overlay:
             state["overlay"] = str(self.overlay)
         atomic_write(self.state_path, (json.dumps(state, indent=2) + "\n").encode())
         atomic_write(self.home / ".dotfiles-env", (self.profile + "\n").encode())
+        if added:
+            added = dict.fromkeys([*added, *self.read_added()])
+            self.write_added(self.sandbox_paths)
+            # A linker running at the same time with an older overlay may have put a
+            # path back. Look after the write, so that its own record isn't lost.
+            settings = read_json(self.target(".copilot/settings.json"))
+            live = (
+                settings["sandbox"]["userPolicy"]["filesystem"].get("readwritePaths", [])
+                if settings
+                else added
+            )
+            back = [path for path in added if path in live and path not in self.sandbox_paths]
+            if back:
+                self.write_added([*self.sandbox_paths, *back])
         if backup:
             print(f"previous configuration: {backup}")
         print(
@@ -967,11 +1003,8 @@ def plan(
     )
     # Work requires sandboxing whatever the overlay says.
     sandbox_enabled = profile == "work" or sandbox_options.get("enabled", False)
-    installer.sandbox_paths = module.claim_writable_paths(
-        settings,
-        installer.old.get("copilot_sandbox_paths", []),
-        sandbox_options.get("readwritePaths", []) if sandbox_enabled else [],
-        path_style,
+    installer.sandbox_paths = (
+        sandbox_options.get("readwritePaths", []) if sandbox_enabled else []
     )
     updated = module.build_settings(
         settings,
@@ -981,6 +1014,7 @@ def plan(
         copilot_home=str(installer.copilot_home),
         sandbox_enabled=sandbox_enabled,
         sandbox_options=sandbox_options,
+        added_paths=installer.added,
         sandbox_mcp_servers=copilot_mcp_sandbox_enabled(installer, settings),
         sensitive_paths=(
             module.load_sensitive(overlay / "copilot/sensitive.json")["paths"]
