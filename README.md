@@ -142,9 +142,10 @@ that equals, contains or lies inside a denied path, including those from
 folder, its parents and `~/.config`, because each holds a denied path. It also
 refuses:
 
-- Copilot's own folder and, on Windows, its program folder
-  `~/AppData/Local/copilot`, and everything in them, where a command could
-  change its own sandbox
+- Copilot's own folder and the ones it loads its program from, and everything in
+  them, where a command could get out of its sandbox. That rules out `~/.cache`,
+  `~/Library/Caches` and `~/AppData/Local`; list a folder inside, such as
+  `~/.cache/uv`
 - `~/.config/dotfiles` and everything in it, where the linker keeps its records
 - a whole drive or network share, including any mount point on macOS and Linux
 - shares on this computer, such as `\\localhost\team`; use the local path

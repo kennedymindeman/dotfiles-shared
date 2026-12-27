@@ -311,7 +311,8 @@ class CopilotSettingsTests(unittest.TestCase):
         shared = ["~", "~/", "~/.ssh", "~/.SSH", "~/.ssh/keys", "~/.config", "~/.copilot",
                   "~/.copilot/settings.json", "~/.copilot/hooks",
                   "~/.config/gh/x", "~/.config/dotfiles", "~/.config/dotfiles/backups",
-                  "~/vault", "~/vault/example/x"]
+                  "~/vault", "~/vault/example/x", "~/.cache", "~/.cache/copilot/pkg",
+                  "~/Library/Caches", "~/AppData/Local"]
         cases = {
             "unix": ["/", "//", "/Users", "/Users/tester", "//Users/tester/.ssh",
                      "~/Library/Application Support", "/managed", "/managed/copilot/logs/x",
@@ -387,10 +388,27 @@ class CopilotSettingsTests(unittest.TestCase):
                 error = self.loosen(platform, home, {"readwritePaths": ["~/private/x"]})
                 self.assertIn("overlaps protected path", error)
 
+    def test_rejects_folders_copilot_was_told_to_load_from(self):
+        home = str(self.root / "user")
+        for name, inside in (
+            ("COPILOT_PKG_CACHE_HOME", "x"), ("COPILOT_CACHE_HOME", "pkg"),
+            ("XDG_CACHE_HOME", "copilot/pkg"), ("LOCALAPPDATA", "copilot/pkg"),
+        ):
+            moved = self.root / name.lower()
+            with self.subTest(name), patch.dict(os.environ, {name: str(moved)}):
+                for path in (moved, moved / inside):
+                    error = self.loosen(self.NATIVE, home, {"readwritePaths": [str(path)]})
+                    self.assertIn("overlaps protected path", error)
+                if name in ("XDG_CACHE_HOME", "LOCALAPPDATA"):
+                    allowed = {"readwritePaths": [str(moved / "uv")]}
+                    self.assertIsInstance(self.loosen(self.NATIVE, home, allowed), dict)
+                    self.settings.unlink()
+
     def test_rejects_macos_volumes(self):
         with patch.object(sys, "platform", "darwin"):
             for path in ("/Volumes", "/volumes/Backup", "/Volumes/Backup/", "/System/Volumes",
-                         "/System/Volumes/Data", "/System/Volumes/Data/Users/tester/scratch"):
+                         "/System/Volumes/Data", "/System/Volumes/Data/Users/tester/scratch",
+                         "/.vol", "/.vol/1/2", "/.nofollow/Users/tester/.ssh", "/.resolve/1/x"):
                 with self.subTest(path=path):
                     error = self.loosen("unix", "/Users/tester", {"readwritePaths": [path]})
                     self.assertIn("whole drive or share", error)

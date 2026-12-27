@@ -122,6 +122,25 @@ def writable_path(item, home, platform, label):
     return str(path)
 
 
+def copilot_program_folders(home, platform):
+    """Return the folders Copilot loads its own program from, on any platform."""
+    folders = [
+        home_path(home, path, platform)
+        for path in (".cache/copilot", "AppData/Local/copilot", "Library/Caches/copilot")
+    ]
+    if (platform == "windows") == (os.name == "nt"):
+        for name, inside in (
+            ("COPILOT_PKG_CACHE_HOME", ""),
+            ("COPILOT_CACHE_HOME", ""),
+            ("XDG_CACHE_HOME", "copilot"),
+            ("LOCALAPPDATA", "copilot"),
+        ):
+            value = os.environ.get(name, "")
+            if os.path.isabs(value):
+                folders.append(os.path.join(value, inside))
+    return folders
+
+
 def check_writable_path(path, denied_paths, platform, label):
     """Refuse a whole drive and any path that overlaps a protected one."""
     path_class = PureWindowsPath if platform == "windows" else PurePosixPath
@@ -136,9 +155,12 @@ def check_writable_path(path, denied_paths, platform, label):
     def whole_drive(item):
         if item == item.parent:
             return True
-        # /System/Volumes holds second names for folders that links don't reveal.
+        # These hold second names for folders that following links doesn't reveal.
         return sys.platform == "darwin" and (
-            item.is_relative_to("/system/volumes")
+            any(
+                item.is_relative_to(alias)
+                for alias in ("/system/volumes", "/.vol", "/.nofollow", "/.resolve")
+            )
             or (item.is_relative_to("/volumes") and len(item.parts) <= 3)
         )
 
@@ -268,19 +290,15 @@ def build_settings(
     for path in sandbox_options.get("readwritePaths", ()):
         check_writable_path(
             path,
-            # Copilot's own folders hold its settings, hooks, tool servers and, on
-            # Windows, its program. A command that can write there can switch its own
-            # sandbox off. The installer's folder records which paths to take back.
+            # Copilot's own folders hold its settings, hooks, tool servers and program.
+            # A command that can write there can switch its own sandbox off. The
+            # installer's folder records which paths to take back.
             [
                 *[expand_home(item, home, platform) for item in filesystem["deniedPaths"]],
                 str(copilot_home_path),
                 home_path(home, ".copilot", platform),
                 home_path(home, ".config/dotfiles", platform),
-                *(
-                    [home_path(home, "AppData/Local/copilot", platform)]
-                    if platform == "windows"
-                    else []
-                ),
+                *copilot_program_folders(home, platform),
             ],
             platform,
             f"{sandbox_options['source']} readwritePaths",
