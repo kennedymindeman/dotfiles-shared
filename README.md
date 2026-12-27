@@ -137,9 +137,10 @@ real work. Each is closed by default. Add only the keys you need:
 Paths must be absolute or start with `~/`, without `..`. Linking refuses a path
 that equals, contains or lies inside a denied path, including those from
 `copilot/sensitive.json` and any you denied in Copilot. That rules out the home
-folder, its parents, `~/.config` and `~/.copilot`, because each holds a denied
-path. It also refuses a whole drive or network share. List the narrower folder
-you need instead. Links are followed for this check.
+folder, its parents and `~/.config`, because each holds a denied path. It also
+refuses Copilot's own folder and everything in it, where a command could change
+its own sandbox settings, and a whole drive or network share. List the narrower
+folder you need instead. Links are followed for this check.
 
 The keys apply only while the sandbox is on. Work keeps it on whatever `enabled`
 says. Remove a key and relink to close its gap again. Linking removes only the

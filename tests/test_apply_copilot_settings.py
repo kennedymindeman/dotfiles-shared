@@ -305,15 +305,18 @@ class CopilotSettingsTests(unittest.TestCase):
         sensitive = self.root / "sensitive.json"
         sensitive.write_text('{"paths": ["vault/example"]}', encoding="utf-8")
         shared = ["~", "~/", "~/.ssh", "~/.SSH", "~/.ssh/keys", "~/.config", "~/.copilot",
+                  "~/.copilot/settings.json", "~/.copilot/hooks",
                   "~/.config/gh/x", "~/vault", "~/vault/example/x"]
         cases = {
             "unix": ["/", "//", "/Users", "/Users/tester", "//Users/tester/.ssh",
-                     "~/Library/Application Support", "/managed", "/managed/copilot/logs/x"],
+                     "~/Library/Application Support", "/managed", "/managed/copilot/logs/x",
+                     "/managed/copilot/settings.json"],
             "windows": ["C:/", "D:\\", r"C:\Users", r"c:\users\TESTER", r"C:\Users\tester\.ssh",
                         "~/AppData", "~/AppData/Roaming", r"\\server\share", r"\\?\C:\Users\tester\.ssh",
                         r"\\.\C:\Users\tester\.ssh", r"\\localhost\C$\Users\tester\.ssh",
                         "~/.ssh.", "~/.ssh ", "~/.ssh::$DATA", "C:scratch", "/scratch",
-                        "E:/managed", "E:/managed/copilot/logs/x"],
+                        "E:/managed", "E:/managed/copilot/logs/x",
+                        "E:/managed/copilot/settings.json"],
         }
         for platform, home in self.HOMES:
             managed = "/managed/copilot" if platform == "unix" else r"E:\managed\copilot"
@@ -343,7 +346,7 @@ class CopilotSettingsTests(unittest.TestCase):
         error = self.loosen(
             "windows" if os.name == "nt" else "unix", str(home), {"readwritePaths": ["~/keys"]}
         )
-        self.assertIn("overlaps denied path", error)
+        self.assertIn("overlaps protected path", error)
 
     def test_disables_sandbox_on_unsupported_windows(self):
         result = self.apply(

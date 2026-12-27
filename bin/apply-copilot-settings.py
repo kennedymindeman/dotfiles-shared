@@ -99,7 +99,7 @@ def writable_path(item, home, platform, label):
 
 
 def check_writable_path(path, denied_paths, platform, label):
-    """Refuse a drive root and any path that overlaps a denied one."""
+    """Refuse a drive root and any path that overlaps a protected one."""
     path_class = PureWindowsPath if platform == "windows" else PurePosixPath
     native = (platform == "windows") == (os.name == "nt")
 
@@ -119,7 +119,7 @@ def check_writable_path(path, denied_paths, platform, label):
                 item.is_relative_to(secret) or secret.is_relative_to(item)
                 for item in candidates
             ):
-                raise ValueError(f"{label} entry {path} overlaps denied path {denied}")
+                raise ValueError(f"{label} entry {path} overlaps protected path {denied}")
 
 
 def claim_writable_paths(settings, previous, wanted, platform):
@@ -261,7 +261,13 @@ def build_settings(
     for path in sandbox_options.get("readwritePaths", ()):
         check_writable_path(
             path,
-            filesystem["deniedPaths"],
+            # Copilot's own folder holds its settings, hooks and tool servers. A
+            # command that can write there can switch its own sandbox off.
+            [
+                *filesystem["deniedPaths"],
+                str(copilot_home_path),
+                home_path(home, ".copilot", platform),
+            ],
             platform,
             f"{sandbox_options['source']} readwritePaths",
         )
