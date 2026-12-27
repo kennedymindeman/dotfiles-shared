@@ -86,9 +86,10 @@ commands and language servers. Relinking preserves the saved boolean
 to sandboxing MCP servers when the setting is missing or when switching
 from home. A session-only change does not update this preference.
 Both work launchers request
-`--sandbox` even if an old overlay opted out. The settings disable bypass,
-Git and GitHub CLI credential injection, developer tool access and local
-network access. Outbound access defaults to on for approved services.
+`--sandbox` even if an old overlay opted out. The settings disable
+Git and GitHub CLI credential injection and developer tool access. They also
+disable bypass and local network access unless an overlay
+[loosens the sandbox](#loosen-the-sandbox). Outbound access defaults to on for approved services.
 Existing outbound blocks, host rules and proxy settings remain in place.
 This does not restrict outbound traffic to approved hosts by itself.
 
@@ -108,6 +109,45 @@ proxy configurations can fail under these restrictions. Check the
 with your administrator before changing access. Only a
 [managed sandbox policy](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#enterprise-managed-sandbox-floor)
 can require Copilot to stop if the sandbox is unavailable.
+
+### Loosen the sandbox
+
+An overlay's `copilot/sandbox.json` can open three gaps when the sandbox blocks
+real work. Each is closed by default. Add only the keys you need:
+
+```json
+{
+  "allowLocalNetwork": true,
+  "allowBypass": false,
+  "readwritePaths": ["~/scratch"]
+}
+```
+
+- `allowLocalNetwork` lets sandboxed commands reach localhost and the local
+  network, including any service there that trusts local callers.
+- `allowBypass` lets a single command run outside the sandbox, with your full
+  file and network access and your real credentials. Approvals run in assisted
+  mode, where a model may approve the command without asking you, so this is
+  not a hard limit. `/sandbox disable` also turns the sandbox off for you,
+  unless managed policy forbids it.
+- `readwritePaths` lets sandboxed commands change and delete everything in those
+  folders. If one holds code that later runs outside the sandbox, such as the
+  overlay itself, a command can use it to get out.
+
+Paths must be absolute or start with `~/`, without `..`. Linking refuses a path
+that equals, contains or lies inside a denied path, including those from
+`copilot/sensitive.json` and any you denied in Copilot. That rules out the home
+folder, its parents, `~/.config` and `~/.copilot`, because each holds a denied
+path. It also refuses a whole drive or network share. List the narrower folder
+you need instead. Links are followed for this check.
+
+The keys apply only while the sandbox is on. Work keeps it on whatever `enabled`
+says. Remove a key and relink to close its gap again. Linking removes only the
+paths it added and keeps those you added in Copilot.
+
+`bin/apply-copilot-settings.py` run by itself takes the file with
+`--sandbox-config` and needs `--sandbox-enabled true` for the keys to apply. It
+keeps no record of the paths it adds, so remove those yourself.
 
 ## Serve a local wiki over MCP
 
@@ -313,7 +353,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 | `powershell/profile.<profile>.ps1` | Sourced after shared PowerShell setup on Windows |
 | `herdr.<profile>.toml`, `herdr.<profile>.<os>.toml` | Merged in that order into shared `herdr/config.toml` (overlay tables extend, arrays of tables such as `[[keys.command]]` append and an entry with the same `key` replaces the shared one, other values replace), e.g. `terminal.default_shell`; `<os>` is `windows`, `darwin`, or `linux`; herdr has no include. Once herdr rewrites its config from Settings, linking keeps that file with a warning |
 | `copilot/subagents.json` | Merged subagent fields; unchanged owned fields removed when no longer configured |
-| `copilot/sandbox.json` | Home defaults to off. Set `{"enabled": true}` to enable the home sandbox with MCP servers outside it. Work always sandboxes commands and preserves the saved MCP preference on relink. Both profiles reject non-boolean values. Managed policy can require stricter settings. |
+| `copilot/sandbox.json` | Home defaults to off. Set `{"enabled": true}` to enable the home sandbox with MCP servers outside it. Work always sandboxes commands and preserves the saved MCP preference on relink. `allowLocalNetwork`, `allowBypass` and `readwritePaths` [loosen the sandbox](#loosen-the-sandbox) while it is on. Both profiles reject invalid values. Managed policy can require stricter settings. |
 | `copilot/sensitive.json` | Extra secrets for Copilot, e.g. `{"env": ["EXAMPLE_TOKEN"], "paths": [".config/example"]}`; `env` names join `--secret-env-vars`, home-relative `/`-separated `paths` join the sandbox deny list and launch refusal; invalid files fail linking and refuse launch |
 
 Shell blocks set `DOTFILES_ENV` and `DOTFILES_PRIVATE_DIR` to the selected profile

@@ -1,8 +1,11 @@
 """Tests for the hardened Copilot settings installer."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -196,6 +199,151 @@ class CopilotSettingsTests(unittest.TestCase):
                     sensitive_path=sensitive,
                 )
             self.assertFalse(self.settings.exists())
+
+    HOMES = (("unix", "/Users/tester"), ("windows", r"C:\Users\tester"))
+
+    def loosen(self, platform, home, data, enabled="true", options=()):
+        """Run the command line with an overlay sandbox file; return its error or sandbox."""
+        config = self.root / "sandbox.json"
+        config.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                settings_module.main([
+                    "--settings", str(self.settings), "--subagents", str(self.subagents),
+                    "--home", home, "--platform", platform,
+                    "--sandbox-enabled", enabled, "--sandbox-config", str(config), *options,
+                ])
+        except SystemExit:
+            return stderr.getvalue()
+        return json.loads(self.settings.read_text(encoding="utf-8"))["sandbox"]
+
+    def test_sandbox_file_without_loosening_keys_changes_no_bytes(self):
+        for platform, home in self.HOMES:
+            for enabled in ("true", "false"):
+                with self.subTest(platform=platform, enabled=enabled):
+                    self.apply(platform, home, sandbox_enabled=enabled == "true")
+                    expected = self.settings.read_bytes()
+                    self.settings.unlink()
+                    self.loosen(platform, home, {})
+                    self.settings.unlink()
+                    self.loosen(platform, home, {"enabled": True, "unknown": 1}, enabled)
+                    self.assertEqual(self.settings.read_bytes(), expected)
+                    self.settings.unlink()
+
+    def test_sandbox_keys_loosen_only_what_they_name(self):
+        cases = {
+            "unix": (["~/scratch", "~/.config/tool", "/srv/work/"],
+                     ["/Users/tester/scratch", "/Users/tester/.config/tool", "/srv/work"]),
+            "windows": (["~/scratch", "D:/work", r"\\server\share\team"],
+                        [r"C:\Users\tester\scratch", r"D:\work", r"\\server\share\team"]),
+        }
+        for platform, home in self.HOMES:
+            paths, expected = cases[platform]
+            for key, value in (
+                ("allowLocalNetwork", True), ("allowBypass", True), ("readwritePaths", paths)
+            ):
+                with self.subTest(platform=platform, key=key):
+                    strict = self.loosen(platform, home, {})
+                    self.settings.unlink()
+                    if key == "allowLocalNetwork":
+                        strict["userPolicy"]["network"][key] = True
+                    elif key == "allowBypass":
+                        strict[key] = True
+                    else:
+                        strict["userPolicy"]["filesystem"][key] = expected
+                    self.assertEqual(self.loosen(platform, home, {key: value}), strict)
+                    self.settings.unlink()
+
+    def test_sandbox_keys_do_nothing_while_the_sandbox_is_off(self):
+        data = {"enabled": True, "allowLocalNetwork": True, "allowBypass": True,
+                "readwritePaths": ["~/scratch"]}
+        for platform, home in self.HOMES:
+            with self.subTest(platform=platform):
+                self.apply(platform, home)
+                expected = self.settings.read_bytes()
+                self.settings.unlink()
+                self.loosen(platform, home, data, enabled="false")
+                self.assertEqual(self.settings.read_bytes(), expected)
+                self.settings.unlink()
+
+    def test_writable_paths_keep_the_users_own_and_do_not_repeat(self):
+        self.settings.parent.mkdir()
+        for platform, home, own, same in (
+            ("unix", "/Users/tester", "/srv/own", "/srv/own/"),
+            ("windows", r"C:\Users\tester", r"D:\Own", "d:/own"),
+        ):
+            self.settings.write_text(json.dumps(
+                {"sandbox": {"userPolicy": {"filesystem": {"readwritePaths": [own]}}}}
+            ), encoding="utf-8")
+            for _ in range(2):
+                sandbox = self.loosen(platform, home, {"readwritePaths": [same, "~/scratch"]})
+                self.assertEqual(
+                    sandbox["userPolicy"]["filesystem"]["readwritePaths"],
+                    [own, settings_module.home_path(home, "scratch", platform)],
+                )
+
+    def test_rejects_invalid_sandbox_file(self):
+        bad = [(key, {key: value}) for key in ("enabled", "allowLocalNetwork", "allowBypass")
+               for value in ("true", 1, None)]
+        bad += [("readwritePaths", {"readwritePaths": value}) for value in (
+            "~/scratch", None, {}, [1], [""], ["scratch"], ["./scratch"], ["~other/x"],
+            ["~/scratch/../.ssh"], ["/srv/x\0"],
+        )]
+        bad += [("sandbox.json", "[]"), ("sandbox.json", "{not json")]
+        for platform, home in self.HOMES:
+            for key, data in bad:
+                for enabled in ("true", "false"):
+                    with self.subTest(platform=platform, data=data, enabled=enabled):
+                        error = self.loosen(platform, home, data, enabled)
+                        self.assertIsInstance(error, str)
+                        self.assertIn(str(self.root / "sandbox.json"), error)
+                        self.assertIn(key, error)
+                        self.assertFalse(self.settings.exists())
+
+    def test_rejects_writable_paths_that_reach_a_secret(self):
+        sensitive = self.root / "sensitive.json"
+        sensitive.write_text('{"paths": ["vault/example"]}', encoding="utf-8")
+        shared = ["~", "~/", "~/.ssh", "~/.SSH", "~/.ssh/keys", "~/.config", "~/.copilot",
+                  "~/.config/gh/x", "~/vault", "~/vault/example/x"]
+        cases = {
+            "unix": ["/", "//", "/Users", "/Users/tester", "//Users/tester/.ssh",
+                     "~/Library/Application Support", "/managed", "/managed/copilot/logs/x"],
+            "windows": ["C:/", "D:\\", r"C:\Users", r"c:\users\TESTER", r"C:\Users\tester\.ssh",
+                        "~/AppData", "~/AppData/Roaming", r"\\server\share", r"\\?\C:\Users\tester\.ssh",
+                        r"\\.\C:\Users\tester\.ssh", r"\\localhost\C$\Users\tester\.ssh",
+                        "~/.ssh.", "~/.ssh ", "~/.ssh::$DATA", "C:scratch", "/scratch",
+                        "E:/managed", "E:/managed/copilot/logs/x"],
+        }
+        for platform, home in self.HOMES:
+            managed = "/managed/copilot" if platform == "unix" else r"E:\managed\copilot"
+            for path in shared + cases[platform]:
+                with self.subTest(platform=platform, path=path):
+                    error = self.loosen(
+                        platform, home, {"readwritePaths": [path]},
+                        options=("--sensitive", str(sensitive), "--copilot-home", managed),
+                    )
+                    self.assertIsInstance(error, str)
+                    self.assertIn(f"{self.root / 'sandbox.json'} readwritePaths", error)
+                    self.assertFalse(self.settings.exists())
+
+    def test_rejects_writable_link_to_a_secret(self):
+        home = self.root / "user"
+        (home / ".ssh").mkdir(parents=True)
+        link = home / "keys"
+        if os.name == "nt":
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(home / ".ssh")],
+                capture_output=True,
+            )
+            if result.returncode:
+                self.skipTest("junction creation is unavailable")
+        else:
+            link.symlink_to(home / ".ssh", target_is_directory=True)
+        error = self.loosen(
+            "windows" if os.name == "nt" else "unix", str(home), {"readwritePaths": ["~/keys"]}
+        )
+        self.assertIn("overlaps denied path", error)
 
     def test_disables_sandbox_on_unsupported_windows(self):
         result = self.apply(

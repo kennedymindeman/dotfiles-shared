@@ -416,6 +416,16 @@ class Installer:
             print(f"remove: {path}")
         if dry_run:
             return
+        previous = self.old.get("copilot_sandbox_paths", [])
+        if set(self.sandbox_paths) - set(previous):
+            # Claim new paths first: a run cut off after writing the settings would
+            # otherwise leave paths that look like the user's own.
+            claimed = {
+                **self.old, "copilot_sandbox_paths": [*previous, *self.sandbox_paths]
+            }
+            atomic_write(
+                self.state_path, (json.dumps(claimed, indent=2) + "\n").encode()
+            )
         backup = None
         for relative, action, value in self.changes:
             path = self.target(relative)
@@ -456,6 +466,8 @@ class Installer:
             "copilot_subagents": self.subagents,
             "hooks": {name: digest(text.encode()) for name, text in self.hooks.items()},
         }
+        if self.sandbox_paths:
+            state["copilot_sandbox_paths"] = self.sandbox_paths
         if self.overlay:
             state["overlay"] = str(self.overlay)
         atomic_write(self.state_path, (json.dumps(state, indent=2) + "\n").encode())
@@ -510,15 +522,6 @@ MSYS_NO_PATHCONV=1
 export USERPROFILE MSYS_NO_PATHCONV
 exec "$python" -X utf8 -I "$script" "$@"
 """.encode()
-
-
-def copilot_sandbox_enabled(overlay, profile):
-    """Validate the overlay even when work requires sandboxing."""
-    path = overlay / "copilot/sandbox.json" if overlay else None
-    enabled = read_json(path, {}).get("enabled", False) if path else False
-    if not isinstance(enabled, bool):
-        raise TypeError(f"{path} enabled must be true or false")
-    return profile == "work" or enabled
 
 
 def copilot_mcp_sandbox_enabled(installer, settings):
@@ -956,13 +959,28 @@ def plan(
         if name in agents and not agents[name]:
             del agents[name]
     installer.subagents = subagents
+    path_style = "windows" if platform == "windows" else "unix"
+    sandbox_options = (
+        module.load_sandbox(overlay / "copilot/sandbox.json", str(home), path_style)
+        if overlay
+        else {}
+    )
+    # Work requires sandboxing whatever the overlay says.
+    sandbox_enabled = profile == "work" or sandbox_options.get("enabled", False)
+    installer.sandbox_paths = module.claim_writable_paths(
+        settings,
+        installer.old.get("copilot_sandbox_paths", []),
+        sandbox_options.get("readwritePaths", []) if sandbox_enabled else [],
+        path_style,
+    )
     updated = module.build_settings(
         settings,
         subagents,
         str(home),
-        "windows" if platform == "windows" else "unix",
+        path_style,
         copilot_home=str(installer.copilot_home),
-        sandbox_enabled=copilot_sandbox_enabled(overlay, profile),
+        sandbox_enabled=sandbox_enabled,
+        sandbox_options=sandbox_options,
         sandbox_mcp_servers=copilot_mcp_sandbox_enabled(installer, settings),
         sensitive_paths=(
             module.load_sensitive(overlay / "copilot/sensitive.json")["paths"]

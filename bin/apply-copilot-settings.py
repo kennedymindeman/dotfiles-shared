@@ -79,6 +79,78 @@ def merge_unique(existing, additions):
     return list(dict.fromkeys([*existing, *additions]))
 
 
+def writable_path(item, home, platform, label):
+    """Expand ~ and return an absolute path that means what it spells."""
+    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
+    if item == "~" or item.startswith("~/"):
+        item = home_path(home, item[2:] or ".", platform)
+    path = path_class(item)
+    if not path.is_absolute() or ".." in path.parts or "\0" in item:
+        raise ValueError(f"{label} entry must be an absolute path without ..: {item!r}")
+    if platform == "windows":
+        # Other spellings of a local folder that a comparison by name would miss.
+        if re.match(r"\\\\([?.]\\|[^\\]+\\([a-z]|admin)\$)", str(path), re.IGNORECASE) or any(
+            part.endswith((".", " ")) or ":" in part for part in path.parts[1:]
+        ):
+            raise ValueError(f"{label} entry must be a plain Windows path: {item!r}")
+    elif path.parts[0] == "//":
+        path = PurePosixPath("/", *path.parts[1:])
+    return str(path)
+
+
+def check_writable_path(path, denied_paths, platform, label):
+    """Refuse a drive root and any path that overlaps a denied one."""
+    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
+    native = (platform == "windows") == (os.name == "nt")
+
+    def forms(value):
+        values = [value]
+        if native and path_class(value).is_absolute():
+            values.append(os.path.realpath(value))
+        # macOS ignores case too, so compare that way everywhere.
+        return {path_class(item.casefold()) for item in values}
+
+    candidates = forms(path)
+    if any(item == item.parent for item in candidates):
+        raise ValueError(f"{label} entry is a whole drive or share: {path}")
+    for denied in denied_paths:
+        for secret in forms(denied):
+            if any(
+                item.is_relative_to(secret) or secret.is_relative_to(item)
+                for item in candidates
+            ):
+                raise ValueError(f"{label} entry {path} overlaps denied path {denied}")
+
+
+def claim_writable_paths(settings, previous, wanted, platform):
+    """Drop previously added paths that are no longer wanted. Return the wanted
+    paths that are the installer's to remove later, not ones the user already had."""
+    if not previous and not wanted:
+        return []
+    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
+    sandbox = require_object(settings, "sandbox", "sandbox")
+    user_policy = require_object(sandbox, "userPolicy", "sandbox.userPolicy")
+    filesystem = require_object(
+        user_policy, "filesystem", "sandbox.userPolicy.filesystem"
+    )
+    current = require_string_list(
+        filesystem, "readwritePaths", "sandbox.userPolicy.filesystem.readwritePaths"
+    )
+    ours = {path_class(path) for path in previous}
+    present = {path_class(path) for path in current}
+    stale = ours - {path_class(path) for path in wanted}
+    filesystem["readwritePaths"] = [
+        path for path in current if path_class(path) not in stale
+    ]
+    if not filesystem["readwritePaths"]:
+        del filesystem["readwritePaths"]
+    return [
+        path
+        for path in wanted
+        if path_class(path) in ours or path_class(path) not in present
+    ]
+
+
 def build_settings(
     existing,
     subagents,
@@ -88,6 +160,7 @@ def build_settings(
     copilot_home=None,
     sensitive_paths=(),
     sandbox_mcp_servers=False,
+    sandbox_options=None,
 ):
     if not isinstance(existing, dict):
         raise ValueError("Copilot settings must be a JSON object")
@@ -137,6 +210,9 @@ def build_settings(
         disabled_mcp_servers, ["github-mcp-server"]
     )
 
+    sandbox_options = sandbox_options or {}
+    # Loosening a sandbox that is off would only take effect by surprise later.
+    loosen = sandbox_options if sandbox_enabled else {}
     sandbox = require_object(existing, "sandbox", "sandbox")
     sandbox.update(
         {
@@ -144,7 +220,7 @@ def build_settings(
             "addCurrentWorkingDirectory": True,
             "sandboxMcpServers": sandbox_mcp_servers,
             "sandboxLspServers": True,
-            "allowBypass": False,
+            "allowBypass": loosen.get("allowBypass", False),
             "allowDevToolAccess": False,
         }
     )
@@ -182,10 +258,31 @@ def build_settings(
         ],
     )
 
+    for path in sandbox_options.get("readwritePaths", ()):
+        check_writable_path(
+            path,
+            filesystem["deniedPaths"],
+            platform,
+            f"{sandbox_options['source']} readwritePaths",
+        )
+    if loosen.get("readwritePaths"):
+        writable = require_string_list(
+            filesystem, "readwritePaths", "sandbox.userPolicy.filesystem.readwritePaths"
+        )
+        present = {path_class(path) for path in writable}
+        filesystem["readwritePaths"] = [
+            *writable,
+            *[
+                path
+                for path in loosen["readwritePaths"]
+                if path_class(path) not in present
+            ],
+        ]
+
     network = require_object(user_policy, "network", "sandbox.userPolicy.network")
     if not isinstance(network.setdefault("allowOutbound", True), bool):
         raise ValueError("sandbox.userPolicy.network.allowOutbound must be true or false")
-    network["allowLocalNetwork"] = False
+    network["allowLocalNetwork"] = loosen.get("allowLocalNetwork", False)
 
     if platform == "unix":
         seatbelt = require_object(user_policy, "seatbelt", "sandbox.userPolicy.seatbelt")
@@ -226,6 +323,26 @@ def load_sensitive(path):
     return {"env": env, "paths": paths}
 
 
+def load_sandbox(path, home, platform):
+    """Return an overlay's sandbox switches and expanded writable paths."""
+    data = load_json(path, str(path)) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must be an object")
+    options = {"source": str(path)}
+    for key in ("enabled", "allowLocalNetwork", "allowBypass"):
+        options[key] = data.get(key, False)
+        if not isinstance(options[key], bool):
+            raise TypeError(f"{path} {key} must be true or false")
+    paths = data.get("readwritePaths", [])
+    label = f"{path} readwritePaths"
+    if not isinstance(paths, list) or any(not isinstance(item, str) for item in paths):
+        raise TypeError(f"{label} must be an array of paths")
+    options["readwritePaths"] = merge_unique(
+        [], [writable_path(item, home, platform, label) for item in paths]
+    )
+    return options
+
+
 def write_settings(path, settings):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink():
@@ -259,6 +376,7 @@ def apply_settings(
     sandbox_enabled=False,
     copilot_home=None,
     sensitive_path=None,
+    sandbox_path=None,
 ):
     settings = load_json(settings_path, "Copilot settings") if settings_path.exists() else {}
     subagents = load_json(subagents_path, "subagent settings")
@@ -270,6 +388,9 @@ def apply_settings(
         sandbox_enabled=sandbox_enabled,
         copilot_home=copilot_home,
         sensitive_paths=load_sensitive(sensitive_path)["paths"] if sensitive_path else (),
+        sandbox_options=(
+            load_sandbox(sandbox_path, home, platform) if sandbox_path else None
+        ),
     )
     write_settings(settings_path, updated)
 
@@ -281,6 +402,12 @@ def main(argv=None):
     parser.add_argument("--home", required=True)
     parser.add_argument("--copilot-home")
     parser.add_argument("--sensitive", type=Path)
+    parser.add_argument(
+        "--sandbox-config",
+        type=Path,
+        help="overlay copilot/sandbox.json; its loosening keys apply only with "
+        "--sandbox-enabled true, which also decides over the file's enabled key",
+    )
     parser.add_argument("--platform", required=True, choices=("unix", "windows"))
     parser.add_argument(
         "--sandbox-enabled",
@@ -297,8 +424,9 @@ def main(argv=None):
             sandbox_enabled=args.sandbox_enabled == "true",
             copilot_home=args.copilot_home,
             sensitive_path=args.sensitive,
+            sandbox_path=args.sandbox_config,
         )
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, TypeError) as error:
         parser.exit(1, f"apply-copilot-settings: {error}\n")
 
 
