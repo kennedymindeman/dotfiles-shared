@@ -358,12 +358,12 @@ def load_sandbox(path, home, platform):
         raise TypeError(f"{label} must be an array of paths")
     path_class = PureWindowsPath if platform == "windows" else PurePosixPath
     # Copilot's own dialog saves a link and its target, so grant both.
-    granted = [
-        writable_path(spelling, home, platform, label)
-        for item in paths
-        for spelling in spellings(writable_path(item, home, platform, label), platform)
-    ]
-    options["readwritePaths"] = list({path_class(path): path for path in granted}.values())
+    granted = {}
+    for item in paths:
+        for spelling in spellings(writable_path(item, home, platform, label), platform):
+            path = writable_path(spelling, home, platform, label)
+            granted.setdefault(path_class(path), path)
+    options["readwritePaths"] = list(granted.values())
     return options
 
 
