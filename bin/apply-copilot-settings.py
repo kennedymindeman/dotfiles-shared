@@ -5,8 +5,11 @@ import argparse
 import json
 import os
 import re
+import socket
 import stat
+import sys
 import tempfile
+import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
@@ -79,6 +82,102 @@ def merge_unique(existing, additions):
     return list(dict.fromkeys([*existing, *additions]))
 
 
+def expand_home(item, home, platform):
+    if item == "~" or item.startswith("~/"):
+        return home_path(home, item[2:], platform)
+    return item
+
+
+def spellings(path, platform):
+    """Return the path and, when this computer can follow links in it, its target."""
+    if (platform == "windows") == (os.name == "nt") and os.path.isabs(path):
+        return [path, os.path.realpath(path)]
+    return [path]
+
+
+def writable_path(item, home, platform, label):
+    """Expand ~ and return an absolute path that means what it spells."""
+    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
+    item = expand_home(item, home, platform)
+    path = path_class(item)
+    if not path.is_absolute() or ".." in path.parts or "\0" in item:
+        raise ValueError(f"{label} entry must be an absolute path without ..: {item!r}")
+    if platform == "windows":
+        # Other spellings of a local folder that a comparison by name would miss.
+        own_names = "|".join(
+            re.escape(name)
+            for name in (socket.gethostname(), os.environ.get("COMPUTERNAME", "localhost"))
+        )
+        this_computer = (
+            rf"(localhost|127\.[\d.]+|::1|--1\.ipv6-literal\.net|({own_names})(\.[^\\]+)?)\.?"
+        )
+        if re.match(
+            rf"\\\\([?.]\\|[^\\]+\\([a-z]|admin)\$|{this_computer}\\)",
+            str(path),
+            re.IGNORECASE,
+        ) or any(part.endswith((".", " ")) or ":" in part for part in path.parts[1:]):
+            raise ValueError(f"{label} entry must be a plain Windows path: {item!r}")
+    elif path.parts[0] == "//":
+        path = PurePosixPath("/", *path.parts[1:])
+    return str(path)
+
+
+def copilot_program_folders(home, platform):
+    """Return the folders Copilot loads its own program from, on any platform."""
+    folders = [
+        home_path(home, path, platform)
+        for path in (".cache/copilot", "AppData/Local/copilot", "Library/Caches/copilot")
+    ]
+    if (platform == "windows") == (os.name == "nt"):
+        for name, inside in (
+            ("COPILOT_PKG_CACHE_HOME", ""),
+            ("COPILOT_CACHE_HOME", ""),
+            ("XDG_CACHE_HOME", "copilot"),
+            ("LOCALAPPDATA", "copilot"),
+        ):
+            value = os.environ.get(name, "")
+            if os.path.isabs(value):
+                folders.append(os.path.join(value, inside))
+    return folders
+
+
+def check_writable_path(path, denied_paths, platform, label):
+    """Refuse a whole drive and any path that overlaps a protected one."""
+    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
+
+    def forms(value):
+        # macOS ignores case and Unicode composition, so compare that way everywhere.
+        return {
+            path_class(unicodedata.normalize("NFC", item).casefold())
+            for item in spellings(value, platform)
+        }
+
+    def whole_drive(item):
+        if item == item.parent:
+            return True
+        # These hold second names for folders that following links doesn't reveal.
+        return sys.platform == "darwin" and (
+            any(
+                item.is_relative_to(alias)
+                for alias in ("/system/volumes", "/.vol", "/.nofollow", "/.resolve")
+            )
+            or (item.is_relative_to("/volumes") and len(item.parts) <= 3)
+        )
+
+    candidates = forms(path)
+    if any(whole_drive(item) for item in candidates) or (
+        platform != "windows" and any(map(os.path.ismount, spellings(path, platform)))
+    ):
+        raise ValueError(f"{label} entry is a whole drive or share: {path}")
+    for denied in denied_paths:
+        for secret in forms(denied):
+            if any(
+                item.is_relative_to(secret) or secret.is_relative_to(item)
+                for item in candidates
+            ):
+                raise ValueError(f"{label} entry {path} overlaps protected path {denied}")
+
+
 def build_settings(
     existing,
     subagents,
@@ -88,7 +187,10 @@ def build_settings(
     copilot_home=None,
     sensitive_paths=(),
     sandbox_mcp_servers=False,
+    sandbox_options=None,
+    added_paths=(),
 ):
+    """Return updated settings. added_paths are writable paths an earlier link added."""
     if not isinstance(existing, dict):
         raise ValueError("Copilot settings must be a JSON object")
     if not isinstance(subagents, dict) or any(
@@ -137,6 +239,9 @@ def build_settings(
         disabled_mcp_servers, ["github-mcp-server"]
     )
 
+    sandbox_options = sandbox_options or {}
+    # Loosening a sandbox that is off would only take effect by surprise later.
+    loosen = sandbox_options if sandbox_enabled else {}
     sandbox = require_object(existing, "sandbox", "sandbox")
     sandbox.update(
         {
@@ -144,7 +249,7 @@ def build_settings(
             "addCurrentWorkingDirectory": True,
             "sandboxMcpServers": sandbox_mcp_servers,
             "sandboxLspServers": True,
-            "allowBypass": False,
+            "allowBypass": loosen.get("allowBypass", False),
             "allowDevToolAccess": False,
         }
     )
@@ -182,10 +287,39 @@ def build_settings(
         ],
     )
 
+    for path in sandbox_options.get("readwritePaths", ()):
+        check_writable_path(
+            path,
+            # Copilot's own folders hold its settings, hooks, tool servers and program.
+            # A command that can write there can switch its own sandbox off. The
+            # installer's folder records which paths to take back.
+            [
+                *[expand_home(item, home, platform) for item in filesystem["deniedPaths"]],
+                str(copilot_home_path),
+                home_path(home, ".copilot", platform),
+                home_path(home, ".config/dotfiles", platform),
+                *copilot_program_folders(home, platform),
+            ],
+            platform,
+            f"{sandbox_options['source']} readwritePaths",
+        )
+    wanted = loosen.get("readwritePaths", [])
+    if wanted or added_paths:
+        writable = require_string_list(
+            filesystem, "readwritePaths", "sandbox.userPolicy.filesystem.readwritePaths"
+        )
+        ours = {path_class(path) for path in (*added_paths, *wanted)}
+        filesystem["readwritePaths"] = [
+            *[path for path in writable if path_class(path) not in ours],
+            *wanted,
+        ]
+        if not filesystem["readwritePaths"]:
+            del filesystem["readwritePaths"]
+
     network = require_object(user_policy, "network", "sandbox.userPolicy.network")
     if not isinstance(network.setdefault("allowOutbound", True), bool):
         raise ValueError("sandbox.userPolicy.network.allowOutbound must be true or false")
-    network["allowLocalNetwork"] = False
+    network["allowLocalNetwork"] = loosen.get("allowLocalNetwork", False)
 
     if platform == "unix":
         seatbelt = require_object(user_policy, "seatbelt", "sandbox.userPolicy.seatbelt")
@@ -198,7 +332,7 @@ def load_json(path, label):
     try:
         with path.open(encoding="utf-8-sig") as stream:
             return json.load(stream)
-    except json.JSONDecodeError as error:
+    except ValueError as error:
         raise ValueError(f"{label} is not valid JSON: {error}") from error
 
 
@@ -224,6 +358,31 @@ def load_sensitive(path):
     ):
         raise ValueError(f"{path} paths must be an array of home-relative paths using /")
     return {"env": env, "paths": paths}
+
+
+def load_sandbox(path, home, platform):
+    """Return an overlay's sandbox switches and writable paths, with link targets."""
+    data = load_json(path, str(path)) if path.exists() else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must be an object")
+    options = {"source": str(path)}
+    for key in ("enabled", "allowLocalNetwork", "allowBypass"):
+        options[key] = data.get(key, False)
+        if not isinstance(options[key], bool):
+            raise TypeError(f"{path} {key} must be true or false")
+    paths = data.get("readwritePaths", [])
+    label = f"{path} readwritePaths"
+    if not isinstance(paths, list) or any(not isinstance(item, str) for item in paths):
+        raise TypeError(f"{label} must be an array of paths")
+    path_class = PureWindowsPath if platform == "windows" else PurePosixPath
+    # Copilot's own dialog saves a link and its target, so grant both.
+    granted = {}
+    for item in paths:
+        for spelling in spellings(writable_path(item, home, platform, label), platform):
+            path = writable_path(spelling, home, platform, label)
+            granted.setdefault(path_class(path), path)
+    options["readwritePaths"] = list(granted.values())
+    return options
 
 
 def write_settings(path, settings):
@@ -259,6 +418,7 @@ def apply_settings(
     sandbox_enabled=False,
     copilot_home=None,
     sensitive_path=None,
+    sandbox_path=None,
 ):
     settings = load_json(settings_path, "Copilot settings") if settings_path.exists() else {}
     subagents = load_json(subagents_path, "subagent settings")
@@ -270,6 +430,9 @@ def apply_settings(
         sandbox_enabled=sandbox_enabled,
         copilot_home=copilot_home,
         sensitive_paths=load_sensitive(sensitive_path)["paths"] if sensitive_path else (),
+        sandbox_options=(
+            load_sandbox(sandbox_path, home, platform) if sandbox_path else None
+        ),
     )
     write_settings(settings_path, updated)
 
@@ -281,6 +444,12 @@ def main(argv=None):
     parser.add_argument("--home", required=True)
     parser.add_argument("--copilot-home")
     parser.add_argument("--sensitive", type=Path)
+    parser.add_argument(
+        "--sandbox-config",
+        type=Path,
+        help="overlay copilot/sandbox.json; its loosening keys apply only with "
+        "--sandbox-enabled true, which also decides over the file's enabled key",
+    )
     parser.add_argument("--platform", required=True, choices=("unix", "windows"))
     parser.add_argument(
         "--sandbox-enabled",
@@ -297,8 +466,9 @@ def main(argv=None):
             sandbox_enabled=args.sandbox_enabled == "true",
             copilot_home=args.copilot_home,
             sensitive_path=args.sensitive,
+            sandbox_path=args.sandbox_config,
         )
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, TypeError) as error:
         parser.exit(1, f"apply-copilot-settings: {error}\n")
 
 

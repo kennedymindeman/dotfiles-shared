@@ -27,7 +27,7 @@ class LinkTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, WEZTERM_CONFIG_FILE=""))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.repo, self.home, self.overlay = [
             self.base / name for name in ("shared", "user", "private")
         ]
@@ -803,6 +803,241 @@ class LinkTests(unittest.TestCase):
             self.apply("home", self.overlay)
         self.assertEqual(self.snapshot(), {})
 
+    def loosened_overlay(self, **keys):
+        work = self.work_overlay()
+        self.write(work / "copilot/sandbox.json", json.dumps(keys))
+        return work
+
+    @property
+    def record(self):
+        return self.home / ".config/dotfiles/copilot-writable-paths.json"
+
+    def sandbox(self):
+        settings = json.loads((self.home / ".copilot/settings.json").read_text())
+        return settings["sandbox"]
+
+    def writable(self):
+        return self.sandbox()["userPolicy"]["filesystem"].get("readwritePaths", [])
+
+    def test_work_overlay_loosens_the_sandbox_and_removing_keys_restores_it(self):
+        self.apply("work", self.work_overlay())
+        settings = self.home / ".copilot/settings.json"
+        state = self.home / ".config/dotfiles/state.json"
+        strict, strict_state = settings.read_bytes(), state.read_bytes()
+        scratch, other = str(self.home / "scratch"), str(self.home / "other")
+        work = self.loosened_overlay(
+            enabled=False, allowLocalNetwork=True, allowBypass=True,
+            readwritePaths=["~/scratch", "~/other"],
+        )
+        self.apply("work", work)
+        sandbox = self.sandbox()
+        self.assertIs(sandbox["enabled"], True)
+        self.assertIs(sandbox["allowBypass"], True)
+        self.assertIs(sandbox["allowDevToolAccess"], False)
+        self.assertEqual(sandbox["auth"], {"git": False, "gh": False})
+        self.assertIs(sandbox["userPolicy"]["network"]["allowLocalNetwork"], True)
+        self.assertEqual(self.writable(), [scratch, other])
+        self.assertIn(
+            str(self.home / ".ssh"), sandbox["userPolicy"]["filesystem"]["deniedPaths"]
+        )
+        self.assertEqual(json.loads(self.record.read_text()), [scratch, other])
+        before = self.snapshot()
+        self.apply("work", work)
+        self.assertEqual(before, self.snapshot())
+
+        self.apply("work", self.loosened_overlay(readwritePaths=["~/other"]))
+        self.assertEqual(self.writable(), [other])
+        self.apply("work", self.loosened_overlay())
+        self.assertEqual(settings.read_bytes(), strict)
+        self.assertEqual(state.read_bytes(), strict_state)
+        self.assertFalse(self.record.exists())
+
+    def test_relink_removes_every_listed_path_and_keeps_the_users_others(self):
+        settings = self.home / ".copilot/settings.json"
+        own, both, later, scratch = (
+            str(self.home / name) for name in ("own", "both", "later", "scratch")
+        )
+        self.write(settings, json.dumps(
+            {"sandbox": {"userPolicy": {"filesystem": {"readwritePaths": [own, both]}}}}
+        ))
+        work = self.loosened_overlay(readwritePaths=["~/both", "~/scratch"])
+        self.apply("work", work)
+        self.assertEqual(self.writable(), [own, both, scratch])
+        data = json.loads(settings.read_text())
+        data["sandbox"]["userPolicy"]["filesystem"]["readwritePaths"].append(later)
+        self.write(settings, json.dumps(data))
+        self.apply("work", work)
+        self.assertCountEqual(self.writable(), [own, both, scratch, later])
+        self.apply("work")
+        self.assertEqual(self.writable(), [own, later])
+
+    def test_profile_switch_takes_back_the_loosened_sandbox(self):
+        self.apply("work", self.loosened_overlay(
+            allowLocalNetwork=True, allowBypass=True, readwritePaths=["~/scratch"]
+        ))
+        home_keys = {"allowLocalNetwork": True, "allowBypass": True, "readwritePaths": ["~/games"]}
+        games = [str(self.home / "games")]
+        for enabled, paths in ((False, []), (True, games), (False, []), (True, games)):
+            self.write(
+                self.overlay / "copilot/sandbox.json", json.dumps({"enabled": enabled, **home_keys})
+            )
+            self.apply("home", self.overlay)
+            sandbox = self.sandbox()
+            self.assertIs(sandbox["enabled"], enabled)
+            self.assertIs(sandbox["allowBypass"], enabled)
+            self.assertIs(sandbox["userPolicy"]["network"]["allowLocalNetwork"], enabled)
+            self.assertEqual(self.writable(), paths)
+        self.apply("work")
+        self.assertIs(self.sandbox()["allowBypass"], False)
+        self.assertIs(self.sandbox()["userPolicy"]["network"]["allowLocalNetwork"], False)
+        self.assertEqual(self.writable(), [])
+
+    def test_interrupted_link_still_owns_the_writable_paths_it_added(self):
+        work, write = self.loosened_overlay(readwritePaths=["~/scratch"]), link.atomic_write
+
+        def stop_after_settings(path, data):
+            write(path, data)
+            if path.name == "settings.json":
+                raise OSError("interrupted")
+
+        with patch.object(link, "atomic_write", stop_after_settings), self.assertRaises(OSError):
+            self.apply("work", work)
+        self.assertEqual(self.writable(), [str(self.home / "scratch")])
+        self.write(work / "copilot/sandbox.json", "{}")
+        # Files copied by the interrupted run are unchanged, so linking adopts them.
+        self.apply("work", work)
+        self.assertEqual(self.writable(), [])
+
+    def test_two_linkers_at_once_still_take_the_path_back(self):
+        """Another linker, on the old or the new overlay, runs in full at each file access."""
+        with_key, without = {"readwritePaths": ["~/scratch"]}, {}
+        sandbox = self.work_overlay() / "copilot/sandbox.json"
+        real = {name: getattr(link, name) for name in ("read_json", "atomic_write")}
+        for start, mine, other in (
+            (without, with_key, with_key), (with_key, without, with_key),
+            (with_key, with_key, without), (without, with_key, without),
+        ):
+            step, finished = 0, False
+            while not finished:
+                self.write(sandbox, json.dumps(start))
+                self.apply("work", self.work_overlay())
+                calls = 0
+
+                def interleave(name):
+                    def call(*args):
+                        nonlocal calls
+                        result = real[name](*args)
+                        calls += 1
+                        if calls == step + 1:
+                            self.write(sandbox, json.dumps(other))
+                            self.apply("work", self.work_overlay())
+                            self.write(sandbox, json.dumps(mine))
+                        return result
+                    return call
+
+                self.write(sandbox, json.dumps(mine))
+                with patch.multiple(link, **{name: interleave(name) for name in real}):
+                    self.apply("work", self.work_overlay())
+                finished = calls <= step
+                self.write(sandbox, "{}")
+                self.apply("work", self.work_overlay())
+                with self.subTest(start=start, mine=mine, other=other, step=step):
+                    self.assertEqual(self.writable(), [])
+                    self.assertFalse(self.record.exists())
+                step += 1
+
+    def test_linker_keeps_the_record_of_a_path_another_one_just_added(self):
+        for name in ("read_json", "atomic_write"):
+            work = self.loosened_overlay(readwritePaths=["~/scratch"])
+            self.apply("work", work)
+            real = getattr(link, name)
+            pending = [json.dumps({"readwritePaths": ["~/scratch", "~/other"]})]
+
+            def interleave(path, *args):
+                if name == "atomic_write":
+                    real(path, *args)
+                if path.name == "settings.json" and pending:
+                    self.write(work / "copilot/sandbox.json", pending.pop())
+                    self.apply("work", work)
+                    self.write(work / "copilot/sandbox.json", "{}")
+                if name == "read_json":
+                    return real(path, *args)
+
+            self.write(work / "copilot/sandbox.json", "{}")
+            with patch.object(link, name, interleave):
+                self.apply("work", work)
+            self.assertEqual(pending, [])
+            self.apply("work", work)
+            with self.subTest(around=name):
+                self.assertEqual(self.writable(), [])
+
+    def test_lost_records_are_rebuilt_while_the_key_is_present(self):
+        work = self.loosened_overlay(readwritePaths=["~/scratch"])
+        state = self.home / ".config/dotfiles/state.json"
+        self.apply("work", work)
+        # An older linker rewrites state.json with only the fields it knows.
+        known = ("profile", "files", "copilot_home", "copilot_subagents", "hooks", "overlay")
+        old = {key: value for key, value in json.loads(state.read_text()).items() if key in known}
+        for lose in (
+            lambda: self.write(state, json.dumps(old)),
+            lambda: (state.unlink(), self.record.unlink(missing_ok=True)),
+        ):
+            self.write(work / "copilot/sandbox.json", '{"readwritePaths": ["~/scratch"]}')
+            self.apply("work", work)
+            lose()
+            self.apply("work", work)
+            self.write(work / "copilot/sandbox.json", "{}")
+            self.apply("work", work)
+            self.assertEqual(self.writable(), [])
+
+    def test_damaged_record_stops_linking_and_says_what_to_do(self):
+        work = self.loosened_overlay(readwritePaths=["~/scratch"])
+        self.apply("work", work)
+        for damaged in (b"", b"null", b'"x"', b"[[]]", b"{}", "[]".encode("utf-16")):
+            self.record.write_bytes(damaged)
+            before = self.snapshot()
+            with self.subTest(damaged=damaged), self.assertRaisesRegex(
+                ValueError, r"copilot-writable-paths\.json .*settings\.json, delete the record"
+            ):
+                self.apply("work", work)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_failed_first_link_keeps_the_legacy_home_check(self):
+        self.write(self.home / ".dotfiles-env", "home\n")
+        self.write(
+            self.overlay / "copilot/sandbox.json",
+            '{"enabled": true, "readwritePaths": ["~/scratch"]}',
+        )
+        write = link.atomic_write
+
+        def locked(path, data):
+            if path.name == "settings.json":
+                raise OSError("locked")
+            write(path, data)
+
+        with patch.object(link, "atomic_write", locked), self.assertRaises(OSError):
+            self.apply("home", self.overlay)
+        with self.assertRaisesRegex(ValueError, "legacy home installation"):
+            self.apply("work")
+
+    def test_wrongly_encoded_overlay_file_is_named(self):
+        (self.overlay / "copilot/subagents.json").write_bytes("{}".encode("utf-16"))
+        with self.assertRaisesRegex(ValueError, "subagents.json"):
+            self.apply("home", self.overlay)
+        self.assertEqual(self.snapshot(), {})
+
+    def test_invalid_loosening_keys_fail_before_writes(self):
+        for key, value in (
+            ("allowLocalNetwork", "yes"), ("allowBypass", 1), ("readwritePaths", "~/scratch"),
+            ("readwritePaths", ["scratch"]), ("readwritePaths", ["~"]),
+            ("readwritePaths", ["~/.ssh"]),
+        ):
+            work = self.loosened_overlay(**{key: value})
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex((TypeError, ValueError), f"sandbox.json {key}"):
+                    self.apply("work", work)
+                self.assertEqual(self.snapshot(), {})
+
     def test_invalid_overlay_sensitive_file_fails_before_writes(self):
         self.write(self.overlay / "copilot/sensitive.json", '{"env": "EXAMPLE_TOKEN"}')
         with self.assertRaisesRegex(ValueError, "sensitive.json env must be"):
@@ -814,6 +1049,7 @@ class LinkTests(unittest.TestCase):
         for relative in (
             ".config/shared.txt", ".gitconfig", ".dotfiles-env",
             ".config/dotfiles/state.json", ".copilot/settings.json",
+            ".config/dotfiles/copilot-writable-paths.json",
             ".config", ".", ".config/shared.txt/child",
             ".config/dotfiles/backups/extra.txt",
         ):
@@ -896,6 +1132,7 @@ class LinkTests(unittest.TestCase):
         self.write(settings, (
             "def build_settings(*args, **kwargs):\n    return {'footer': {}}\n"
             "def load_sensitive(path):\n    return {'paths': []}\n"
+            "def load_sandbox(*args):\n    return {}\n"
         ))
         try:
             installer = link.plan(
