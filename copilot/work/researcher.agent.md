@@ -2,6 +2,7 @@
 name: researcher
 description: Verify public facts against primary sources. Give this agent only a public question.
 tools: [web_fetch, exa/web_search_exa, exa/web_fetch_exa]
+strict-tools-list: true
 include-custom-instructions: false
 ---
 

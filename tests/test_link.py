@@ -784,6 +784,7 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(
             tools, ["tools: [web_fetch, exa/web_search_exa, exa/web_fetch_exa]"]
         )
+        self.assertIn("strict-tools-list: true", header.splitlines())
 
     def test_copilot_sandbox_stays_off_without_an_overlay_switch(self):
         self.apply("home", self.overlay)
