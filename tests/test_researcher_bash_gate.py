@@ -773,7 +773,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             redirects[f"/to-bypass-{i}"] = f"http://{host}:{port}/page"
         if self.path.startswith("/slow"):
             time.sleep(1.5)
-        if self.path == "/hang":
+        if self.path.startswith("/hang"):
             time.sleep(10)
             return
         if self.path == "/chunked-big":
@@ -1147,42 +1147,129 @@ class ResearchGetTests(unittest.TestCase):
         self.assertIn("timed out resolving", message)
         self.assertLess(time.monotonic() - start, 2.5)
 
-    def test_signal_kills_curl_and_removes_the_work_dir(self):
+    def start_get(self, url, patch=""):
+        """Run `get url` in its own process and temp dir, with patch applied
+        to the loaded wrapper rf first. Returns (process, temp dir)."""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         driver = (
-            "import importlib.util, ipaddress, sys\n"
+            "import importlib.util, ipaddress, os, signal, sys, time\n"
             "spec = importlib.util.spec_from_file_location('rf', sys.argv[1])\n"
             "rf = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(rf)\n"
             "rf.public_addresses = lambda h, p, d: [ipaddress.ip_address('127.0.0.1')]\n"
+            f"{patch}\n"
             "rf.main(['get', sys.argv[2]])\n"
         )
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", driver, str(FETCH), url],
+            env={**os.environ, "TMPDIR": str(tmp)},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc, tmp
+
+    def assertStopsCleanly(self, proc, tmp, url):
+        _, err = proc.communicate(timeout=10)
+        self.assertIn(b"stopped by signal", err)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(list(tmp.glob("research-get-*")), [])
+        ps = subprocess.run(
+            ["ps", "-A", "-o", "command"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotIn(url, ps.stdout)
+
+    def test_signal_kills_curl_and_removes_the_work_dir(self):
         url = f"{self.base}/hang"
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             with self.subTest(sig=sig):
                 self.server.requests.clear()
-                proc = subprocess.Popen(
-                    [sys.executable, "-I", "-B", "-c", driver, str(FETCH), url],
-                    env={**os.environ, "TMPDIR": str(tmp)},
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
+                proc, tmp = self.start_get(url)
                 deadline = time.monotonic() + 10
                 while not self.server.requests and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(self.server.requests, "curl never connected")
                 proc.send_signal(sig)
-                _, err = proc.communicate(timeout=10)
-                self.assertIn(b"stopped by signal", err)
-                self.assertEqual(list(tmp.glob("research-get-*")), [])
-                ps = subprocess.run(
-                    ["ps", "-A", "-o", "command"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotIn(url, ps.stdout)
+                self.assertStopsCleanly(proc, tmp, url)
+
+    def test_signal_at_a_bad_moment_still_stops_cleanly(self):
+        """Each patch makes the wrapper signal itself at one exact moment."""
+        moments = {
+            "work dir just made": """
+real = rf.tempfile.mkdtemp
+def mkdtemp(*args, **kwargs):
+    path = real(*args, **kwargs)
+    os.kill(os.getpid(), signal.SIGTERM)
+    return path
+rf.tempfile.mkdtemp = mkdtemp
+""",
+            # Curl must be connected by then: one whose dir goes away before it
+            # opens its files exits by itself.
+            "curl started but not yet returned by Popen": """
+class Popen(rf.subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        time.sleep(1)
+        os.kill(os.getpid(), signal.SIGTERM)
+rf.subprocess.Popen = Popen
+""",
+            # poll() takes this lock just before the try that releases it. An
+            # exception raised in between leaves it held, so wait() never returns.
+            "poll holding Popen's lock": """
+class Lock:
+    def __init__(self, lock):
+        self.lock, self.sent = lock, False
+    def acquire(self, *args):
+        got = self.lock.acquire(*args)
+        if not self.sent:
+            self.sent = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return got
+    def release(self):
+        self.lock.release()
+    def __enter__(self):
+        return self.lock.__enter__()
+    def __exit__(self, *args):
+        return self.lock.__exit__(*args)
+class Popen(rf.subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._waitpid_lock = Lock(self._waitpid_lock)
+rf.subprocess.Popen = Popen
+""",
+            "second signal during cleanup": """
+real, sleep = rf.shutil.rmtree, time.sleep
+def rmtree(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+    real(*args, **kwargs)
+def first_sleep(seconds):
+    time.sleep = sleep
+    os.kill(os.getpid(), signal.SIGTERM)
+rf.shutil.rmtree, time.sleep = rmtree, first_sleep
+""",
+        }
+        for i, (moment, patch) in enumerate(moments.items()):
+            with self.subTest(moment=moment):
+                url = f"{self.base}/hang?{i}"
+                proc, tmp = self.start_get(url, patch)
+                self.assertStopsCleanly(proc, tmp, url)
+
+    def test_signal_during_a_slow_dns_lookup_stops_the_get(self):
+        patch = """
+def stall(*args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(60)
+rf.public_addresses, rf.socket.getaddrinfo = rf.resolve, stall
+"""
+        url = "http://slow-dns.example/"
+        proc, tmp = self.start_get(url, patch)
+        self.assertStopsCleanly(proc, tmp, url)
 
     def test_unicode_host_path_and_query_are_encoded(self):
         self.any_host()
