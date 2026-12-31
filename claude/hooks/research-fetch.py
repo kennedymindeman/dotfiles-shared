@@ -27,6 +27,7 @@ saves a PDF to DIR/page.pdf only when DIR is given. Single-quote the URL.
 """
 
 import codecs
+import contextlib
 import email
 import html.parser
 import ipaddress
@@ -154,7 +155,9 @@ def resolve(host, port, deadline):
 
     worker = threading.Thread(target=lookup, daemon=True)
     worker.start()
-    worker.join(max(0, deadline - time.monotonic()))
+    while worker.is_alive() and time.monotonic() < deadline:
+        exit_if_stopped()
+        worker.join(0.05)
     if not result:
         fail(f"timed out resolving {host}")
     if isinstance(result[0], OSError):
@@ -308,6 +311,7 @@ def run_curl(url, ip, port, work, deadline):
         proc = subprocess.Popen(argv, stdout=out, stderr=err)
         try:
             while proc.poll() is None:
+                exit_if_stopped()
                 if time.monotonic() > deadline:
                     fail(f"timed out (limit {TIMEOUT} s for the whole call): {url}")
                 if os.fstat(out.fileno()).st_size > RAW_CAP:
@@ -349,21 +353,22 @@ def download(url, deadline):
     """Follow up to MAX_REDIRECTS redirects, checking each hop's URL and
     address; return the final URL, status, headers, and body."""
     url = clean_url(url)
-    work = tempfile.mkdtemp(prefix="research-get-")
-    try:
-        for _ in range(MAX_REDIRECTS + 1):
-            status, headers = fetch_once(url, work, deadline)
-            if not (300 <= status < 400 and headers.get("location")):
-                with open(os.path.join(work, "body"), "rb") as f:
-                    return url, status, headers, f.read()
-            try:
-                url = urllib.parse.urljoin(url, headers["location"])
-            except ValueError:
-                fail(f"bad redirect from {url}: {headers['location']!r}")
-            url = clean_url(url)
-        fail(f"more than {MAX_REDIRECTS} redirects")
-    finally:
-        shutil.rmtree(work)
+    with hold_signals():
+        work = tempfile.mkdtemp(prefix="research-get-")
+        try:
+            for _ in range(MAX_REDIRECTS + 1):
+                status, headers = fetch_once(url, work, deadline)
+                if not (300 <= status < 400 and headers.get("location")):
+                    with open(os.path.join(work, "body"), "rb") as f:
+                        return url, status, headers, f.read()
+                try:
+                    url = urllib.parse.urljoin(url, headers["location"])
+                except ValueError:
+                    fail(f"bad redirect from {url}: {headers['location']!r}")
+                url = clean_url(url)
+            fail(f"more than {MAX_REDIRECTS} redirects")
+        finally:
+            shutil.rmtree(work)
 
 
 def show_text(body, kind, params, max_kb, deadline):
@@ -608,10 +613,35 @@ def slice_frame(video_id, start, end, directory, frame="20"):
     print(png)
 
 
+stopped_by = None  # the first stop signal received
+signals_held = False
+
+
 def stop(signum, frame):
-    """Exit through the finally blocks, which kill curl and remove the get
-    work dir, instead of dying with them left behind."""
-    sys.exit(f"research-fetch: stopped by signal {signum}")
+    global stopped_by
+    stopped_by = stopped_by or signum
+    if not signals_held:
+        exit_if_stopped()
+
+
+def exit_if_stopped():
+    if stopped_by:
+        sys.exit(f"research-fetch: stopped by signal {stopped_by}")
+
+
+@contextlib.contextmanager
+def hold_signals():
+    """Make a stop signal wait for the next exit_if_stopped() call or the end
+    of the block. An exception raised from the handler can land anywhere: inside
+    Popen.poll() it leaves Popen's lock held, so the wait() that follows never
+    returns, and elsewhere it can skip killing curl or removing the work dir."""
+    global signals_held
+    signals_held = True
+    try:
+        yield
+    finally:
+        signals_held = False
+        exit_if_stopped()
 
 
 def clean_stale_gets(root):
