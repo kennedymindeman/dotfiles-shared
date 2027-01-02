@@ -135,6 +135,45 @@ class DiffCoverageTests(unittest.TestCase):
         self.git("config", "branch.main.merge", "refs/heads/main")
         self.assert_runs()
 
+    def add_fork_branch(self, name):
+        self.git("remote", "add", "origin", OWNED)
+        # update-ref, because `git branch` refuses the name FETCH_HEAD.
+        self.git("update-ref", f"refs/heads/{name}", "HEAD")
+        self.git("symbolic-ref", "HEAD", f"refs/heads/{name}")
+        fork = "https://github.com/someone-else/app.git"
+        self.git("config", f"branch.{name}.remote", fork)
+        self.git("config", f"branch.{name}.merge", f"refs/heads/{name}")
+
+    def test_skips_a_fork_branch_whatever_its_name(self):
+        self.git("tag", "v1")
+        for name in ("v1", "FETCH_HEAD", "fix.remote", "\u00a0fix\u00a0"):
+            with self.subTest(name=name):
+                self.add_fork_branch(name)
+                self.assert_skips()
+                self.git("config", "--remove-section", f"branch.{name}")
+                self.assert_runs()
+                self.git("remote", "remove", "origin")
+
+    def test_skips_while_a_fork_branch_is_detached_or_branched_from(self):
+        self.add_fork_branch("fix")
+        self.git("checkout", "-q", "--detach")
+        self.assert_skips()
+        self.git("checkout", "-q", "-b", "mine")
+        self.assert_skips()
+
+    def test_runs_on_branches_tracking_a_remote_or_a_local_branch(self):
+        self.git("remote", "add", "origin", OWNED)
+        for remote in ("origin", "."):
+            with self.subTest(remote=remote):
+                self.git("config", "branch.main.remote", remote)
+                self.git("config", "branch.main.merge", "refs/heads/main")
+                self.assert_runs()
+
+    def test_skips_a_branch_from_a_local_path(self):
+        self.git("remote", "add", "origin", OWNED)
+        self.git("config", "branch.main.remote", "../fork")
+        self.assert_skips()
+
     def test_skips_when_no_owner_is_configured(self):
         self.git("remote", "add", "origin", OWNED)
         self.gitconfig.write_text("")

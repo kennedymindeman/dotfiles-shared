@@ -10,7 +10,8 @@ executable lines back to the agent via additionalContext. Never blocks:
 always exits 0.
 
 Measuring runs the checkout's own code, so it happens only when every remote
-belongs to an owner listed in the user's global Git config, as <host>/<owner>:
+belongs to an owner listed in the user's global Git config, as <host>/<owner>,
+and no branch came from someone else's fork:
 
     [diffCoverage]
         ownedRemote = github.com/example-dev
@@ -52,7 +53,7 @@ def remote_owner(url):
 
 
 def is_owned(root):
-    """True when every remote, and the branch's own source, is the user's."""
+    """True when every remote and every branch's source is the user's."""
     # --global: a value set inside the checkout must not count.
     owners = (
         run(
@@ -66,26 +67,29 @@ def is_owned(root):
         .stdout.lower()
         .split()
     )
-    urls = [
-        line.split(" ", 1)[1]
-        for line in run(
-            "git", "config", "--get-regexp", r"^remote\..*\.url$", cwd=root
-        ).stdout.splitlines()
-    ]
+    entries = run(
+        "git",
+        "config",
+        "-z",
+        "--get-regexp",
+        r"^(remote\..*\.url|branch\..*\.(remote|merge))$",
+        cwd=root,
+    ).stdout.split("\0")
+    names, urls, sources = {"."}, [], []
+    for entry in filter(None, entries):
+        key, value = entry.split("\n", 1)
+        if key.startswith("remote."):
+            names.add(key[len("remote.") : -len(".url")])
+            urls.append(value)
+        elif key.endswith(".remote"):
+            sources.append(value)
+        elif value.startswith("refs/pull/"):
+            return False
     # `gh pr checkout` of a fork leaves origin alone and records the fork's URL,
-    # or refs/pull/<n>/head, on the branch.
-    branch = run(
-        "git", "symbolic-ref", "-q", "--short", "HEAD", cwd=root
-    ).stdout.strip()
-    source, merge = (
-        run("git", "config", "--get", f"branch.{branch}.{key}", cwd=root).stdout.strip()
-        for key in ("remote", "merge")
-    )
-    if merge.startswith("refs/pull/"):
-        return False
-    if ":" in source:
-        urls.append(source)
-    return bool(urls) and all(remote_owner(url) in owners for url in urls)
+    # or refs/pull/<n>/head, on the new branch. Every branch counts, because a
+    # rebase detaches HEAD and a branch started from the fork's records nothing.
+    forks = [source for source in sources if source not in names]
+    return bool(urls) and all(remote_owner(url) in owners for url in urls + forks)
 
 
 def is_measurable(path):
