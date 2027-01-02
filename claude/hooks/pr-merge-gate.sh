@@ -30,7 +30,24 @@
 # written and with its comments dropped as bash drops them, and passes without
 # checks only when neither reading names a merge or both are inert-only.
 # Parsing arbitrary shell can't be made complete, so everything else that
-# names a merge is refused.
+# names a merge is refused. Also refused, because the merge could be out of
+# sight: a gh api PUT whose path after pulls/<number>/ could expand to merge; gh
+# api graphql --input; and gh alias import followed in the same command by a gh
+# command that is not built in, so could be an alias.
+#
+# Known limits: these pass, because the command text doesn't show the merge.
+#   - A script file (sh <file>, source <file>) or eval "$(cat <file>)" that
+#     holds a merge. Running scripts is everyday work, and a file read here
+#     could change before it runs. Refusing only the eval form would leave
+#     sh <file> open.
+#   - A gh alias used in a later command than the one that imported it, or set
+#     up outside this hook. An import on its own merges nothing, so it passes.
+#   - gh api graphql with its query from a file, a variable or $(...), as in
+#     -F query=@<file> and -f query="$(cat <file>)".
+#   - A gh api call whose path holds "pulls/" only inside a variable, or has a
+#     query string after the variable that could be merge.
+#   - gh itself run from a variable ($GH api ...), or an alias run from a quoted
+#     string (bash -c "gh m 7") after its import.
 set -u
 input=$(cat)
 # The form check. The script, a NUL, then the payload, all on stdin: an
@@ -63,6 +80,11 @@ INERT = {"echo", "printf", "grep", "egrep", "fgrep", "head", "tail", "wc", "cat"
 INERT_GIT = {"commit", "log", "show", "status", "grep"}
 INERT_GH = {("pr", s) for s in ("view", "list", "checks", "diff", "create", "comment", "edit")}
 INERT_GH |= {("issue", s) for s in ("view", "list", "create", "comment")}
+# gh won't let an alias replace these. co is left out, because it is an alias.
+GH_BUILT_IN = set("""agent-task alias api attestation auth browse cache codespace
+    completion config copilot discussion extension gist gpg-key help issue label
+    licenses org pr preview project release repo ruleset run search secret skill
+    ssh-key status variable workflow""".split())
 # rg --pre and git grep -O/--open-files-in-pager run a program they are given.
 RUNS_PROGRAM = re.compile(r"--pre\b|--open-files-in-pager|(?<![\w-])-[A-Za-z]*O")
 # Words that may come before a program name in a simple command.
@@ -173,7 +195,7 @@ def strip_comments(cmd):
 def commands(cmd):
     """cmd split at unquoted ; & | newline ( ) { }, keeping $(...), ${...},
     and backticks whole: roughly its simple commands."""
-    parts, cur, i = [], [], 0
+    cur, i = [], 0
     while i < len(cmd):
         c, j = cmd[i], i + 1
         if c == "\\":
@@ -190,13 +212,13 @@ def commands(cmd):
                 if depth == 0:
                     break
         elif c in ";&|\n(){}":
-            parts.append("".join(cur))
+            yield "".join(cur)
             cur = []
             i += 1
             continue
         cur.append(cmd[i:j])
         i = j
-    return parts + ["".join(cur)]
+    yield "".join(cur)
 
 
 def gh_expansion(cmd):
@@ -212,9 +234,43 @@ def gh_expansion(cmd):
     return False
 
 
+def put_could_merge(words):
+    """A gh api call that can be a PUT whose path after pulls/<number>/, or
+    after pulls/, holds an expansion or glob that could spell merge."""
+    methods = re.findall(r"(?:^| )(?:-i?x[ =]?|--method[ =])(\S+)", " ".join(words))
+    if not any(could_be(m, "put") or not m.strip(WILD) for m in methods):
+        return False
+    # A word with = before pulls/ is a field's value, not the path.
+    paths = [re.fullmatch(rf"[^=]*[/{WILD}]pulls/(?:[^/]+/)?([^/]+)/?", w) for w in words]
+    return any(WILD in p[1] and (could_be(p[1], "merge") or not p[1].strip(WILD))
+               for p in paths if p)
+
+
+def hidden_merge(cmd):
+    """Why cmd could run a merge its text doesn't show, or None."""
+    # commands() would split at these, which bash or gh reads as part of a word.
+    cmd = re.sub(r"\\\n|\d*>&\d", "", re.sub(r"\{(owner|repo|branch)\}", r"\1", cmd))
+    calls = re.finditer(r"\bgh\s+api\b", cmd)  # also inside $(...)
+    for m in calls if re.search("pulls/|graphql", re.sub(r"[\"'\\]", "", cmd), re.I) else ():
+        words = skeleton(next(commands(cmd[m.end():]))).split()
+        if put_could_merge(words):
+            return "the last part of a PUT path under pulls/ could expand to merge"
+        if (any(re.fullmatch(r"(https?://\S+/)?/?graphql/?", w) for w in words)
+                and any(w.split("=")[0] == "--input" for w in words)):
+            return ("gh api graphql --input hides its query from the gate; "
+                    "pass it as -f query='<text>'")
+    # A gh right after a quote is printed text more often than a command.
+    imported = re.search(r"\bgh\s+alias\s+import\b", cmd)
+    if imported and any(name not in GH_BUILT_IN for name in
+                        re.findall(r"(?<![\"'])\bgh\s+([\w-]+)", cmd[imported.end():])):
+        return "a gh command after gh alias import could be an alias for a merge"
+    return None
+
+
 def names_merge(cmd):
     bare = re.sub(r"\$\{[^}]*\}|\$\w+|[\"'\\`]", "", cmd)
-    if possible_merge(cmd) or possible_merge(bare) or gh_expansion(cmd):
+    if (possible_merge(cmd) or possible_merge(bare) or gh_expansion(cmd)
+            or hidden_merge(cmd)):
         return True
     words = [w for w in re.split(r"[\s;&|()<>{}]+", skeleton(cmd)) if w]
     gh = any(could_be(w.rsplit("/", 1)[-1], "gh") for w in words)
@@ -228,7 +284,9 @@ def names_merge(cmd):
 
 def api_without_merge(words):
     """A gh api call whose endpoint can't be a merge: outside flag values, no
-    word is quoted, names graphql, or contains merge."""
+    word is quoted, names graphql, contains merge, or could expand to it."""
+    if put_could_merge(skeleton(" ".join(words).replace(QUOTED, WILD)).split()):
+        return False
     words = iter(words)
     for word in words:
         if word in API_VALUE_FLAGS:
@@ -308,6 +366,9 @@ text = strip_comments(cmd)
 if ((not names_merge(cmd) and not names_merge(text))
         or (only_quoted_text(cmd) and only_quoted_text(text))):
     sys.exit(0)
+hidden = hidden_merge(cmd) or hidden_merge(text)
+if hidden:
+    noncanonical(hidden)
 if re.search(r"[\n\r\\`$;|<>(){}*?\[\]~!]", cmd):
     noncanonical("it has a newline, backslash, backtick, or one of $ ; | < > ( ) { } * ? [ ] ~ !")
 quote = ""

@@ -756,6 +756,86 @@ class PrMergeGateTests(unittest.TestCase):
                 self.assertEqual(self.run_hook(command).returncode, 0)
         self.assertEqual(self.gh_calls(), [])
 
+    def test_an_api_put_whose_path_could_expand_to_a_merge_is_refused(self):
+        # A planted file can make the glob match, and a variable can hold the
+        # last path segment.
+        for command in (
+            "gh api -X PUT repos/o/r/pulls/7/me?ge",
+            "gh api -X PUT repos/o/r/pulls/7/me*",
+            "gh api -X PUT repos/o/r/pulls/7/*",
+            "gh api -X PUT repos/o/r/pulls/7/[m]erge",
+            "gh api repos/o/r/pulls/7/me?ge --method=PUT",
+            "gh api -X PUT repos/o/r/pulls/7/${M}",
+            'gh api -XPUT "repos/o/r/pulls/7/$M"',
+            "gh api --method $how repos/o/r/pulls/$n/$M",
+            "out=$(gh api -X PUT repos/o/r/pulls/7/$M)",
+            "gh api -X PUT repos/{owner}/{repo}/pulls/7/${M}",
+            "gh api repos/{owner}/{repo}/pulls/$n/$M --method PUT",
+            "gh api -X PUT repos/o/r/pulls/7/$M/",
+            "gh api 2>&1 -X PUT repos/o/r/pulls/7/$M",
+            "gh \\\n  api -X PUT repos/o/r/pulls/7/$M",
+        ):
+            with self.subTest(command=command):
+                result = self.run_hook(command)
+                self.assertEqual(result.returncode, 2, f"{command!r} was allowed")
+                self.assertIn("one merge form the gate checks", result.stderr)
+        for command in (
+            "gh api repos/o/r/pulls/7/$part",
+            "gh api -X PUT repos/o/r/pulls/$n/update-branch",
+            "gh api -X PUT repos/o/r/pulls/7/reviews/$id -f body='new text'",
+            'gh api -X PUT repos/o/r/contents/a -f message="from pulls/$n"',
+            "gh api -X PUT repos/o/r/contents/$path",
+            "gh api repos/o/r/actions/runs?event=push",
+            "echo 'gh api -X PUT repos/o/r/pulls/7/${M}'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(command).returncode, 0)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_graphql_with_its_body_in_a_file_is_refused(self):
+        for command in (
+            "gh api --input f.json graphql",
+            "gh api graphql --input=f.json",
+            "gh api graphql --input - < f.json",
+        ):
+            with self.subTest(command=command):
+                result = self.run_hook(command)
+                self.assertEqual(result.returncode, 2, f"{command!r} was allowed")
+                self.assertIn("one merge form the gate checks", result.stderr)
+        for command in (
+            "gh api graphql -f query='{viewer{login}}'",
+            "gh api -X POST repos/o/r/issues/5/labels --input labels.json",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(command).returncode, 0)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_running_gh_after_importing_aliases_is_refused(self):
+        for command in (
+            "gh alias import aliases.yml && gh m 7",
+            "gh alias import - < aliases.yml\ngh m 7",
+            "gh alias import a.yml && timeout 60 gh m 7",
+            "gh alias import a.yml && out=$(gh m 7)",
+            'gh alias import a.yml && echo "$(gh m 7)"',
+            "gh alias import a.yml && echo 7 | xargs gh m",
+            "gh alias import a.yml && gh co 7",
+        ):
+            with self.subTest(command=command):
+                result = self.run_hook(command)
+                self.assertEqual(result.returncode, 2, f"{command!r} was allowed")
+                self.assertIn("one merge form the gate checks", result.stderr)
+        for command in (
+            "gh alias list && gh pr view 7",
+            "gh alias import aliases.yml",
+            "gh alias import a.yml && gh alias list",
+            'gh alias import a.yml; echo "gh exit $?"',
+            "gh alias import a.yml && gh pr view 7",
+            "git commit -m 'Refuse gh alias import x && gh m 7'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(command).returncode, 0)
+        self.assertEqual(self.gh_calls(), [])
+
     def test_threads_past_the_first_page_are_read(self):
         result = self.run_hook(f"gh pr merge 8 -R {REPO}", threads_page2="T101\tf.py:9")
         self.assertEqual(result.returncode, 2, result.stderr)
