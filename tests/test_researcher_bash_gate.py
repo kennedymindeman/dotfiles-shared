@@ -1537,7 +1537,7 @@ class WindowsToolTests(unittest.TestCase):
         env["PATH"] = str(self.bin)
         env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(self.tmp)))
         return subprocess.run(
-            [sys.executable, "-c", AS_WINDOWS, str(FETCH), *args],
+            [sys.executable, "-B", "-c", AS_WINDOWS, str(FETCH), *args],
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
