@@ -127,9 +127,30 @@ def parse_interfaces(text):
     return networks
 
 
+def windows_networks():
+    """This PC's IPv4 networks, or None when they can't be read. ipconfig's
+    output is translated, so this asks Windows itself."""
+    import ctypes  # some Linux Pythons lack it
+
+    table = ctypes.create_string_buffer(65536)  # room for 2,700 addresses
+    size = ctypes.c_ulong(len(table))
+    if ctypes.windll.iphlpapi.GetIpAddrTable(table, ctypes.byref(size), 0):
+        return None
+    networks = []
+    for row in range(struct.unpack_from("<I", table)[0]):
+        address, _, mask = struct.unpack_from("<4sI4s", table, 4 + 24 * row)
+        # An adapter with no address is 0.0.0.0 with mask 0, which as a /0
+        # would hold every address.
+        bits = bin(int.from_bytes(mask, "big")).count("1") or 32
+        networks.append(ipaddress.ip_interface((address, bits)).network)
+    return networks
+
+
 def local_networks():
     """The networks this machine's interfaces are on, read now, or None when
     they can't be read."""
+    if sys.platform == "win32":
+        return windows_networks()
     name = "ifconfig" if sys.platform == "darwin" else "ip"
     exe = shutil.which(name, path=SYSTEM_PATH)
     argv = [exe] if name == "ifconfig" else [exe, "-o", "addr"]
@@ -185,7 +206,8 @@ def public_addresses(host, port, deadline):
             or (embedded and not embedded.is_global)
         ):
             fail(f"refusing non-public address {ip} for {host}")
-        if local is None and ip.version == 6:
+        # windows_networks reads only IPv4.
+        if ip.version == 6 and (local is None or sys.platform == "win32"):
             fail(f"refusing {ip} for {host}: cannot read this machine's networks")
         if any(ip in net for net in local or ()):
             fail(f"refusing {ip} for {host}: it is on this machine's network")
@@ -494,7 +516,12 @@ def png_size(path):
 
 
 def run(argv):
-    sys.exit(subprocess.run(argv, check=False).returncode)
+    try:
+        sys.exit(subprocess.run(argv, check=False).returncode)
+    except FileNotFoundError:
+        if sys.platform != "win32":
+            raise
+        sys.exit(f"research-fetch: {argv[0]} is not installed or not on PATH")
 
 
 def ffmpeg():
@@ -668,6 +695,9 @@ def main(argv):
     # Tools read config from their working dir (yt-dlp.conf, uv.toml), so never
     # run them from wherever the researcher's shell happens to be.
     os.chdir(os.path.realpath(tempfile.gettempdir()))
+    if sys.platform == "win32":
+        # Windows looks for a program in the working dir before PATH.
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     if cmd == "scratch" and not args:
         print(os.path.realpath(tempfile.mkdtemp(prefix=PREFIX)))
     elif cmd == "clean" and len(args) == 1:
