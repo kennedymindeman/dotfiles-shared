@@ -1489,11 +1489,23 @@ class WindowsNetworkTests(unittest.TestCase):
             self.check("2606:4700::1")
         self.assertIn("refusing 2606:4700::1", str(e.exception))
 
-    def test_an_unreadable_table_changes_nothing(self):
-        self.as_windows(lambda buffer, size, order: 50)
-        self.assertEqual(self.check("8.8.8.8"), [ipaddress.ip_address("8.8.8.8")])
-        with self.assertRaises(SystemExit):
-            self.check("2606:4700::1")
+    def test_refuses_every_address_when_the_table_cannot_be_read(self):
+        def raises(buffer, size, order):
+            raise OSError("cannot load")
+
+        for name, table in (
+            ("error code", lambda buffer, size, order: 50),
+            ("empty", ip_address_table()),
+            ("raises", raises),
+        ):
+            self.as_windows(table)
+            for host in ("8.8.8.8", "2606:4700::1"):
+                with self.subTest(name, host=host):
+                    with self.assertRaises(SystemExit) as e:
+                        self.check(host)
+                    self.assertIn(
+                        "cannot read this machine's networks", str(e.exception)
+                    )
 
     @unittest.skipUnless(os.name == "nt", "needs Windows")
     def test_reads_this_pcs_real_networks(self):

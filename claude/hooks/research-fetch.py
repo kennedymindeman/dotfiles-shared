@@ -134,7 +134,10 @@ def windows_networks():
 
     table = ctypes.create_string_buffer(65536)  # room for 2,700 addresses
     size = ctypes.c_ulong(len(table))
-    if ctypes.windll.iphlpapi.GetIpAddrTable(table, ctypes.byref(size), 0):
+    try:
+        if ctypes.windll.iphlpapi.GetIpAddrTable(table, ctypes.byref(size), 0):
+            return None
+    except (AttributeError, OSError):
         return None
     networks = []
     for row in range(struct.unpack_from("<I", table)[0]):
@@ -143,7 +146,7 @@ def windows_networks():
         # would hold every address.
         bits = bin(int.from_bytes(mask, "big")).count("1") or 32
         networks.append(ipaddress.ip_interface((address, bits)).network)
-    return networks
+    return networks or None
 
 
 def local_networks():
@@ -207,7 +210,8 @@ def public_addresses(host, port, deadline):
         ):
             fail(f"refusing non-public address {ip} for {host}")
         # windows_networks reads only IPv4.
-        if ip.version == 6 and (local is None or sys.platform == "win32"):
+        windows = sys.platform == "win32"
+        if (local is None or windows) if ip.version == 6 else (local is None and windows):
             fail(f"refusing {ip} for {host}: cannot read this machine's networks")
         if any(ip in net for net in local or ()):
             fail(f"refusing {ip} for {host}: it is on this machine's network")
