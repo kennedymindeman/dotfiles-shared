@@ -769,6 +769,11 @@ class PrMergeGateTests(unittest.TestCase):
             'gh api -XPUT "repos/o/r/pulls/7/$M"',
             "gh api --method $how repos/o/r/pulls/$n/$M",
             "out=$(gh api -X PUT repos/o/r/pulls/7/$M)",
+            "gh api -X PUT repos/{owner}/{repo}/pulls/7/${M}",
+            "gh api repos/{owner}/{repo}/pulls/$n/$M --method PUT",
+            "gh api -X PUT repos/o/r/pulls/7/$M/",
+            "gh api 2>&1 -X PUT repos/o/r/pulls/7/$M",
+            "gh \\\n  api -X PUT repos/o/r/pulls/7/$M",
         ):
             with self.subTest(command=command):
                 result = self.run_hook(command)
@@ -777,6 +782,8 @@ class PrMergeGateTests(unittest.TestCase):
         for command in (
             "gh api repos/o/r/pulls/7/$part",
             "gh api -X PUT repos/o/r/pulls/$n/update-branch",
+            "gh api -X PUT repos/o/r/pulls/7/reviews/$id -f body='new text'",
+            'gh api -X PUT repos/o/r/contents/a -f message="from pulls/$n"',
             "gh api -X PUT repos/o/r/contents/$path",
             "gh api repos/o/r/actions/runs?event=push",
             "echo 'gh api -X PUT repos/o/r/pulls/7/${M}'",
@@ -807,6 +814,11 @@ class PrMergeGateTests(unittest.TestCase):
         for command in (
             "gh alias import aliases.yml && gh m 7",
             "gh alias import - < aliases.yml\ngh m 7",
+            "gh alias import a.yml && timeout 60 gh m 7",
+            "gh alias import a.yml && out=$(gh m 7)",
+            'gh alias import a.yml && echo "$(gh m 7)"',
+            "gh alias import a.yml && echo 7 | xargs gh m",
+            "gh alias import a.yml && gh co 7",
         ):
             with self.subTest(command=command):
                 result = self.run_hook(command)
@@ -815,6 +827,9 @@ class PrMergeGateTests(unittest.TestCase):
         for command in (
             "gh alias list && gh pr view 7",
             "gh alias import aliases.yml",
+            "gh alias import a.yml && gh alias list",
+            'gh alias import a.yml; echo "gh exit $?"',
+            "gh alias import a.yml && gh pr view 7",
             "git commit -m 'Refuse gh alias import x && gh m 7'",
         ):
             with self.subTest(command=command):
