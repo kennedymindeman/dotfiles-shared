@@ -17,6 +17,10 @@ from unittest import mock
 
 import click
 from click.testing import CliRunner
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.data_structures import Size
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.console import Console
 from rich.status import Status
 
@@ -36,6 +40,23 @@ def setUpModule():
     rec = mock.patch.object(w, "RECORDINGS", Path(home.name) / "recordings")
     rec.start()
     unittest.addModuleCleanup(rec.stop)
+
+
+def drive_select(lib, stream, prompt, choices):
+    """Run the real select list on a terminal writing to `stream`, press Down
+    then Enter, and return (answer, text shown without escape codes)."""
+    output = Vt100_Output(stream, lambda: Size(rows=24, columns=200))
+    with (
+        create_pipe_input() as keys,
+        create_app_session(input=keys, output=output),
+        mock.patch.object(lib, "_require_terminal"),
+        mock.patch.object(sys, "stdout", stream),
+    ):
+        keys.send_text("\x1b[B\r")
+        answer = lib.select(prompt, choices)
+    stream.flush()
+    shown = stream.buffer.getvalue().decode(stream.encoding)
+    return answer, re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", shown)
 
 
 class EnvTests(unittest.TestCase):
@@ -232,6 +253,10 @@ class TTYBuffer(io.StringIO):
         return True
 
 
+class UTF8TTYBuffer(TTYBuffer):
+    encoding = "utf-8"  # a plain StringIO has none, which selects ASCII glyphs
+
+
 class LiteralLineTests(unittest.TestCase):
     """Text a user copies prints exactly as given, on one physical line."""
 
@@ -245,6 +270,13 @@ class LiteralLineTests(unittest.TestCase):
         "brew install foo \\\\",
         "brew install foo \\\\\\",
         "[bold]not markup[/] and [/] :key: [b]",
+        "name\tvalue\t\tend",
+        "{key} ${HOME} %s 100% %(x)d",
+        "café → 日本 ✓",
+        "[link=https://example.com]docs[/link]",
+        "port 8080, 3.14, 0x1F, 1,000, None True",
+        "https://example.com/a_(b)?q=%20&r=[1]#frag",
+        "/opt/my app/x.conf C:\\Program Files\\new\\table.txt",
     )
 
     def load(self, width, out=None):
@@ -290,17 +322,77 @@ class LiteralLineTests(unittest.TestCase):
 
     def test_every_helper_prints_the_exact_text_on_one_line(self):
         self.assertEqual(len(self.CMD), 200)
-        for width in (80, 40):
-            lib, out = self.load(width)
+        for width, buffer in ((80, TTYBuffer), (40, TTYBuffer), (80, UTF8TTYBuffer)):
+            lib, out = self.load(width, buffer())
+            self.assertEqual(lib.CHECK, "✓" if buffer is UTF8TTYBuffer else "ok")
             for name, (fn, prefix) in self.helpers(lib).items():
                 for msg in self.MESSAGES:
                     with self.subTest(width=width, helper=name, msg=msg[:30]):
                         got = self.capture(lib, out, lambda: fn(msg))
                         self.assertEqual(self.plain(got), f"{prefix}{msg}\n")
 
+    def test_prompts_show_the_exact_text(self):
+        lib, out = self.load(80, UTF8TTYBuffer())
+        for name, fn, reader, suffix in (
+            ("ask", lib.ask, "visible_prompt_func", " "),
+            ("ask_secret", lib.ask_secret, "hidden_prompt_func", " "),
+            ("pause", lib.pause, "visible_prompt_func", " "),
+            ("confirm", lib.confirm, "visible_prompt_func", " [y/N]: "),
+        ):
+            for msg in self.MESSAGES:
+                with (
+                    self.subTest(prompt=name, msg=msg[:30]),
+                    mock.patch.object(lib, "_require_terminal"),
+                    mock.patch.object(click.termui, reader, return_value="y") as read,
+                ):
+                    self.capture(lib, out, lambda: fn(msg))
+                    read.assert_called_once_with(f"  {msg}{suffix}")
+        for msg in self.MESSAGES:
+            if "\t" in msg or len(msg) > 190:  # select's docstring rules these out
+                continue
+            with self.subTest(prompt="select", msg=msg[:30]):
+                stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                answer, shown = drive_select(lib, stream, msg, ["one", "two"])
+                self.assertEqual(answer, "two")
+                self.assertIn(f"? {msg} ", shown)
+
+    def test_control_characters_that_move_the_cursor_are_dropped(self):
+        lib, out = self.load(80)
+        for name, (fn, prefix) in self.helpers(lib).items():
+            with self.subTest(helper=name):
+                got = self.capture(lib, out, lambda: fn("a\rb\ac\bd\ve\ff\tg"))
+                self.assertEqual(self.plain(got), f"{prefix}abcdef\tg\n")
+
+    def test_write_env_line_prints_the_exact_path(self):
+        lib, out = self.load(80)
+        with mock.patch.object(lib, "write_env"):
+            wiz = lib.Wizard("T", 1)
+            got = self.capture(lib, out, lambda: wiz.write_env("/tmp/a\tb", "KEY", "v"))
+        self.assertEqual(self.plain(got), f"  {lib.CHECK} wrote KEY {lib.ARROW} /tmp/a\tb\n")
+
+    def banner(self, intro):
+        lib, out = self.load(80)
+        with mock.patch.object(lib, "_require_terminal"), mock.patch.object(lib, "pause"):
+            got = self.capture(lib, out, lib.Wizard("T", 1, intro=intro).banner)
+        return self.plain(got).splitlines()
+
+    def test_banner_keeps_long_intro_lines_whole(self):
+        for path in ("/opt/" + "a" * 90 + "/x.conf", "/opt/my app/" + "b c/" * 25 + "x.conf"):
+            with self.subTest(path=path[:15]):
+                lines = self.banner(["Short line", path])
+                self.assertIn(path, lines)
+                self.assertIn("Short line", lines)
+                self.assertIn("Stop any time with Ctrl-C and re-run later.", lines)
+
+    def test_banner_boxes_an_intro_that_fits(self):
+        # 80 columns less two borders, two spaces of padding, and the column
+        # rich keeps free on a legacy Windows console.
+        lines = self.banner(["x" * 75])
+        self.assertTrue([x for x in lines if re.fullmatch(r"\W x{75} *\W", x)], lines)
+
     def test_summary_lines_print_the_exact_text_on_one_line(self):
-        for width in (80, 40):
-            lib, out = self.load(width)
+        for width, buffer in ((80, TTYBuffer), (40, TTYBuffer), (80, UTF8TTYBuffer)):
+            lib, out = self.load(width, buffer())
             for msg in self.MESSAGES:
                 with self.subTest(width=width, msg=msg[:30]):
                     wiz = lib.Wizard("T", 1)
@@ -323,6 +415,11 @@ class LiteralLineTests(unittest.TestCase):
                 got = self.capture(lib, out, lambda: fn(msg))
                 self.assertIn(f"{lib.BOLD}abc-123{lib.RESET}", got)
                 self.assertEqual(self.plain(got), self.plain(f"{prefix}{msg}\n"))
+
+    def test_ansi_constants_are_empty_without_a_terminal(self):
+        lib, _ = self.load(80, io.StringIO())
+        names = ("BOLD", "DIM", "RESET", "BLUE", "GREEN", "YELLOW", "RED")
+        self.assertEqual([getattr(lib, n) for n in names], [""] * len(names))
 
     def test_narrow_consoles_keep_long_headings_whole(self):
         name = "A stage name that is much longer than the thirty columns"
@@ -410,6 +507,70 @@ class EncodingTests(unittest.TestCase):
                     wiz.finish(ok=False)
                     out.flush()
                     err.flush()
+
+    def test_unencodable_caller_text_is_replaced(self):
+        text = "Zażółć → 日本"
+        for encoding in ("cp1252", "ascii"):
+            shown = text.encode(encoding, "replace").decode(encoding)
+            lib, out, err = self.load(encoding)
+            wiz = lib.Wizard(text, 1, intro=[text])
+            wiz.written.append(("KEY", text))
+            wiz.todo.append(text)
+            calls = {
+                **{f.__name__: f for f in (lib.say, lib.step, lib.note, lib.warn, lib.ok)},
+                "show_url": lib.show_url,
+                "die": lib.die,
+                "banner": lambda _: wiz.banner(),
+                "stage": wiz.stage,
+                "finish": lambda _: wiz.finish(ok=False),
+            }
+            for name, fn in calls.items():
+                with (
+                    self.subTest(encoding=encoding, call=name),
+                    mock.patch.object(sys, "stdout", out),
+                    mock.patch.object(sys, "stderr", err),
+                    mock.patch.object(lib, "_require_terminal"),
+                    mock.patch.object(lib, "pause"),
+                    contextlib.suppress(SystemExit),
+                ):
+                    stream = err if name == "die" else out
+                    stream.flush()
+                    start = len(stream.buffer.getvalue())
+                    fn(text)
+                    stream.flush()
+                    got = stream.buffer.getvalue()[start:].decode(encoding)
+                    self.assertIn(shown, got)
+            with self.subTest(encoding=encoding, call="status"):
+                term = Console(file=out, force_terminal=True)
+                with mock.patch.object(lib, "console", term), lib.status(text):
+                    pass
+                out.flush()
+            for fn, reader in (
+                (lib.ask, "visible_prompt_func"),
+                (lib.ask_secret, "hidden_prompt_func"),
+                (lib.pause, "visible_prompt_func"),
+                (lib.confirm, "visible_prompt_func"),
+            ):
+                # getpass opens the terminal itself, so the prompt has to be
+                # encodable before it gets there.
+                with (
+                    self.subTest(encoding=encoding, call=fn.__name__),
+                    mock.patch.object(sys, "stdout", out),
+                    mock.patch.object(lib, "_require_terminal"),
+                    mock.patch.object(click.termui, reader, return_value="y") as read,
+                ):
+                    fn(text)
+                    self.assertIn(shown, read.call_args.args[0])
+
+    def test_select_on_narrow_consoles(self):
+        for encoding, pointer in (("cp1252", "»"), ("ascii", ">"), ("utf-8", "»")):
+            with self.subTest(encoding=encoding):
+                lib, out, _ = self.load(encoding)
+                answer, shown = drive_select(lib, out, "Which → one?", ["a", "日本"])
+                self.assertEqual(answer, "日本")  # the caller gets its own text back
+                arrow = "→" if encoding == "utf-8" else "?"
+                self.assertIn(f"? Which {arrow} one?", shown)
+                self.assertIn(f"{pointer} a", shown)
 
     def test_utf8_consoles_keep_glyphs(self):
         lib, _, _ = self.load("utf-8")
@@ -722,6 +883,32 @@ class RecordTests(unittest.TestCase):
                 pids = recorder_pids(run)
                 self.assertEqual(len(pids), 1)
                 self.assertEqual([p for p in pids if alive(p)], [], "recorder outlived the wizard")
+
+    def test_ctrl_c_outside_a_prompt_stops_without_a_traceback(self):
+        places = {
+            "status": 'with w.status("Working"):\n    raise KeyboardInterrupt',
+            "between prompts": "raise KeyboardInterrupt",
+        }
+        for name, interrupt in places.items():
+            for args in ([], ["--record"]):
+                with self.subTest(name, args=args):
+                    body = 'wiz = w.Wizard("Demo", 1)\n' + interrupt
+                    proc = self.run_wizard(body, *args, cmd=NO_PERMISSION)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertIn("Stopped. Re-run any time.", proc.stderr)
+                    if args:  # still logged, and still the exit status of a Ctrl-C
+                        self.assertNotIn(proc.returncode, (0, 1))
+                        last = self.events(self.runs()[-1])[-1]
+                        self.assertEqual(last["event"], "exception")
+                        self.assertEqual(last["type"], "KeyboardInterrupt")
+                    else:
+                        self.assertEqual(proc.returncode, 1)
+
+    def test_other_exceptions_still_show_a_traceback(self):
+        proc = self.run_wizard('w.Wizard("Demo", 1)\nraise RuntimeError("bug")')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("RuntimeError: bug", proc.stderr)
+        self.assertNotIn("Stopped", proc.stderr)
 
     @skip_sigint
     def test_sigterm_stops_the_recorder_and_keeps_the_run(self):

@@ -45,9 +45,12 @@ from typing import NoReturn, TypeVar, Union
 
 import click
 import questionary
-from rich.console import Console
+from rich.cells import cell_len
+from rich.console import Console, ConsoleOptions, RenderResult
+from rich.control import strip_control_codes
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.segment import Segment
 from rich.status import Status
 from rich.text import Text
 
@@ -75,6 +78,12 @@ def _encodes(stream: object, text: str) -> bool:
     except (LookupError, UnicodeEncodeError):
         return False
     return True
+
+
+# Text the console can't encode prints as "?" instead of raising.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(errors="replace")
 
 
 # ASCII stand-ins where the console can't encode the glyphs (cp1252 on Windows).
@@ -419,11 +428,13 @@ class Wizard:
         self.clear()
         body = [f"{self.total} stages", "", *self.intro]
         body.append("Stop any time with Ctrl-C and re-run later.")
+        text = "\n".join(map(str, body))
         console.print(Text(str(self.title), style="bold blue"))
-        console.print(
-            Panel(Text("\n".join(map(str, body)), style="dim")),
-            soft_wrap=False,  # wrap intro lines inside the box
-        )
+        # The box would wrap a longer line, and a path in it no longer copies whole.
+        if all(cell_len(x.expandtabs()) <= console.width - 4 for x in text.splitlines()):
+            console.print(Panel(Text(text, style="dim")), soft_wrap=False)
+        else:
+            console.print(_Message((text, "dim")))
         pause("Ready to start?")
 
     # Headings print as a text line over a plain Rule: a Rule title would be
@@ -460,43 +471,59 @@ class Wizard:
         write_env(path, key, value)
         self.written.append((key, str(path)))
         console.print(
-            Text.assemble("  ", (f"{CHECK} wrote", "green"), f" {key} {ARROW} {path}")
+            _Message("  ", (f"{CHECK} wrote", "green"), f" {key} {ARROW} {path}")
         )
 
 
-# Message text goes in as plain Text, never markup, so it prints exactly as
-# given: no escaping, and [tags], :emoji: codes, and backslashes stay literal.
+class _Message:
+    """Message text, plain or as (text, style) parts, that prints exactly as
+    given: [tags], :emoji: codes and backslashes stay literal, and tabs stay
+    tabs, which rich's Text turns into spaces. BEL, BS, VT, FF and CR are
+    dropped, as Text does: they beep or move the cursor over text already
+    shown, so a command could look different from what it is. ESC stays for the
+    ANSI constants above."""
+
+    def __init__(self, *parts: str | tuple[str, str]) -> None:
+        self.parts = parts
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        for part in self.parts:
+            text, style = (part, "") if isinstance(part, str) else part
+            yield Segment(strip_control_codes(text), console.get_style(style))
+        yield Segment.line()
+
+
 def say(msg: str) -> None:
-    console.print(Text.assemble("  ", str(msg)))
+    console.print(_Message("  ", str(msg)))
 
 
 def step(msg: str) -> None:
-    console.print(Text.assemble("  ", (BULLET, "blue"), " ", str(msg)))
+    console.print(_Message("  ", (BULLET, "blue"), " ", str(msg)))
 
 
 def note(msg: str) -> None:
-    console.print(Text.assemble("  ", (str(msg), "dim")))
+    console.print(_Message("  ", (str(msg), "dim")))
 
 
 def warn(msg: str) -> None:
     _log("warn", message=str(msg))
-    console.print(Text.assemble("  ", (f"{WARN} {msg}", "yellow")))
+    console.print(_Message("  ", (f"{WARN} {msg}", "yellow")))
 
 
 def ok(msg: str) -> None:
-    console.print(Text.assemble("  ", (CHECK, "green"), " ", str(msg)))
+    console.print(_Message("  ", (CHECK, "green"), " ", str(msg)))
 
 
 def die(msg: str, code: int = 1) -> NoReturn:
     _log("die", message=str(msg), code=code)
-    err_console.print(Text.assemble("  ", (f"{CROSS} {msg}", "red")))
+    err_console.print(_Message("  ", (f"{CROSS} {msg}", "red")))
     sys.exit(code)
 
 
 def show_url(url: str) -> None:
     """Print a URL for the human to open. Never launches a browser: these
     wizards often run on a headless machine over ssh."""
-    console.print(Text.assemble("  ", (f"{OPEN} open", "green"), " ", str(url)))
+    console.print(_Message("  ", (f"{OPEN} open", "green"), " ", str(url)))
 
 
 def status(msg: str) -> Status:
@@ -516,16 +543,37 @@ def _require_terminal() -> None:
 
 
 _T = TypeVar("_T")
+_STOPPED = "Stopped. Re-run any time."
 
 
-def _prompt(fn: Callable[..., _T], *args: object, **kwargs: object) -> _T:
+def _prompt(fn: Callable[..., _T], text: str, **kwargs: object) -> _T:
     """Run a click prompt; Ctrl-C or closed input stops the wizard cleanly."""
     _require_terminal()
+    # A hidden prompt opens the terminal itself, without errors="replace".
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    text = text.encode(encoding, "replace").decode(encoding)
     try:
-        return fn(*args, **kwargs)
+        return fn(text, **kwargs)
     except click.Abort:
         console.print()
-        die("Stopped. Re-run any time.")
+        die(_STOPPED)
+
+
+_prev_excepthook = sys.excepthook
+
+
+def _stop_on_ctrl_c(tp: type[BaseException], value: BaseException, tb: object) -> None:
+    """Ctrl-C outside a prompt ends like Ctrl-C at one, not in a traceback."""
+    if not issubclass(tp, KeyboardInterrupt):
+        _prev_excepthook(tp, value, tb)  # type: ignore[arg-type]
+        return
+    err_console.print()
+    err_console.print(_Message("  ", (f"{CROSS} {_STOPPED}", "red")))
+    if not _RECORD:  # a recorded run keeps the exit status of a Ctrl-C
+        sys.exit(1)
+
+
+sys.excepthook = _stop_on_ctrl_c
 
 
 def pause(msg: str = "Press Enter to continue") -> None:
@@ -592,11 +640,16 @@ def ask_secret(prompt: str, current: str | None = None) -> str:
 
 
 def select(prompt: str, choices: Sequence[str]) -> str:
-    """Arrow-key list; returns the chosen value. Esc or Ctrl-C stops the wizard."""
+    """Arrow-key list; returns the chosen value. Esc or Ctrl-C stops the wizard.
+
+    Keep `prompt` to a few words: questionary breaks one wider than the terminal
+    into separate lines. Print long text, or anything to copy, with `say` first."""
     _require_terminal()
-    value: str | None = questionary.select(prompt, choices=choices).ask()
+    # questionary's own pointer prints as "?" where the console can't encode it.
+    pointer = {} if _encodes(sys.stdout, "»") else {"pointer": ">"}
+    value: str | None = questionary.select(prompt, choices=choices, **pointer).ask()
     if value is None:
-        die("Stopped. Re-run any time.")
+        die(_STOPPED)
     _log("select", prompt=str(prompt), answer=value)
     return value
 
