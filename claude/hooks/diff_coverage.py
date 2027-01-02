@@ -8,6 +8,15 @@ installed; otherwise stays silent. Runs pytest under coverage, intersects
 the commit's added lines with the coverage data, and reports covered/added
 executable lines back to the agent via additionalContext. Never blocks:
 always exits 0.
+
+Measuring runs the checkout's own code, so it happens only when every remote
+belongs to an owner listed in the user's global Git config, as <host>/<owner>,
+and no branch came from someone else's fork:
+
+    [diffCoverage]
+        ownedRemote = github.com/example-dev
+
+With no owner listed, or no remote, the hook stays silent.
 """
 
 import json
@@ -16,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 HUNK_RE = re.compile(r"^@@ .* \+(\d+)(?:,(\d+))? @@")
@@ -23,6 +33,63 @@ HUNK_RE = re.compile(r"^@@ .* \+(\d+)(?:,(\d+))? @@")
 
 def run(*args, **kwargs):
     return subprocess.run(args, capture_output=True, text=True, check=False, **kwargs)
+
+
+def remote_owner(url):
+    """Return a remote URL's lowercase <host>/<owner>, or None if unclear."""
+    if "://" in url:
+        parts = urlsplit(url)
+        if parts.scheme not in ("https", "ssh"):
+            return None
+        host, path = parts.hostname, parts.path
+    elif m := re.fullmatch(r"(?:[\w.-]+@)?([\w.-]+):(?!:)(.*)", url):
+        host, path = m.groups()
+    else:
+        return None
+    match = re.fullmatch(r"/?([\w.-]+)/([\w.-]+)/?", path)
+    if not host or not match or ".." in match.groups():
+        return None
+    return f"{host}/{match.group(1)}".lower()
+
+
+def is_owned(root):
+    """True when every remote and every branch's source is the user's."""
+    # --global: a value set inside the checkout must not count.
+    owners = (
+        run(
+            "git",
+            "config",
+            "--global",
+            "--includes",
+            "--get-all",
+            "diffCoverage.ownedRemote",
+        )
+        .stdout.lower()
+        .split()
+    )
+    entries = run(
+        "git",
+        "config",
+        "-z",
+        "--get-regexp",
+        r"^(remote\..*\.url|branch\..*\.(remote|merge))$",
+        cwd=root,
+    ).stdout.split("\0")
+    names, urls, sources = {"."}, [], []
+    for entry in filter(None, entries):
+        key, value = entry.split("\n", 1)
+        if key.startswith("remote."):
+            names.add(key[len("remote.") : -len(".url")])
+            urls.append(value)
+        elif key.endswith(".remote"):
+            sources.append(value)
+        elif value.startswith("refs/pull/"):
+            return False
+    # `gh pr checkout` of a fork leaves origin alone and records the fork's URL,
+    # or refs/pull/<n>/head, on the new branch. Every branch counts, because a
+    # rebase detaches HEAD and a branch started from the fork's records nothing.
+    forks = [source for source in sources if source not in names]
+    return bool(urls) and all(remote_owner(url) in owners for url in urls + forks)
 
 
 def is_measurable(path):
@@ -142,7 +209,7 @@ def main():
     root = run(
         "git", "rev-parse", "--show-toplevel", cwd=payload.get("cwd") or None
     ).stdout.strip()
-    if not root:
+    if not root or not is_owned(root):
         return
     msg = report(root)
     if msg:
