@@ -1,4 +1,5 @@
 import contextlib
+import ctypes
 import gzip
 import http.server
 import importlib.util
@@ -24,6 +25,7 @@ import types
 import unittest
 from email.message import EmailMessage
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "claude/hooks/researcher-bash-gate.py"
@@ -1426,6 +1428,173 @@ rf.public_addresses, rf.socket.getaddrinfo = rf.resolve, stall
         self.assertEqual(self.server.requests, [])
         if v6:
             self.assertEqual(v6.requests, [])
+
+
+def ip_address_table(*rows):
+    """A GetIpAddrTable that answers with (address, mask) rows."""
+    data = struct.pack("<I", len(rows)) + b"".join(
+        socket.inet_aton(address)
+        + struct.pack("<I", 1)
+        + socket.inet_aton(mask)
+        + bytes(12)
+        for address, mask in rows
+    )
+
+    def call(buffer, size, order):
+        ctypes.memmove(buffer, data, len(data))
+        return 0
+
+    return call
+
+
+class WindowsNetworkTests(unittest.TestCase):
+    """The Windows branches, with a stand-in for the Windows call."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("research_fetch", FETCH)
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+
+    def as_windows(self, call):
+        dlls = types.SimpleNamespace(
+            iphlpapi=types.SimpleNamespace(GetIpAddrTable=call)
+        )
+        for patch in (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(ctypes, "windll", dlls, create=True),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def check(self, host):
+        return self.mod.public_addresses(host, 443, math.inf)
+
+    def test_refuses_public_ipv4_on_the_pcs_own_network(self):
+        self.as_windows(
+            ip_address_table(
+                ("127.0.0.1", "255.0.0.0"),
+                ("81.2.69.5", "255.255.255.0"),
+                ("0.0.0.0", "0.0.0.0"),  # an adapter with no address
+            )
+        )
+        with self.assertRaises(SystemExit) as e:
+            self.check("81.2.69.10")
+        self.assertIn("this machine's network", str(e.exception))
+        for host in ("81.2.70.1", "8.8.8.8"):
+            self.assertEqual(self.check(host), [ipaddress.ip_address(host)])
+
+    def test_still_refuses_every_ipv6_address(self):
+        self.as_windows(ip_address_table(("81.2.69.5", "255.255.255.0")))
+        with self.assertRaises(SystemExit) as e:
+            self.check("2606:4700::1")
+        self.assertIn("refusing 2606:4700::1", str(e.exception))
+
+    def test_refuses_every_address_when_the_table_cannot_be_read(self):
+        def raises(buffer, size, order):
+            raise OSError("cannot load")
+
+        for name, table in (
+            ("error code", lambda buffer, size, order: 50),
+            ("empty", ip_address_table()),
+            ("raises", raises),
+        ):
+            self.as_windows(table)
+            for host in ("8.8.8.8", "2606:4700::1"):
+                with self.subTest(name, host=host):
+                    with self.assertRaises(SystemExit) as e:
+                        self.check(host)
+                    self.assertIn(
+                        "cannot read this machine's networks", str(e.exception)
+                    )
+
+    @unittest.skipUnless(os.name == "nt", "needs Windows")
+    def test_reads_this_pcs_real_networks(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 53))  # picks an interface and sends nothing
+            own = ipaddress.ip_address(s.getsockname()[0])
+        networks = self.mod.local_networks()
+        self.assertIsNotNone(networks)
+        self.assertIn(ipaddress.ip_network("127.0.0.0/8"), networks)
+        self.assertTrue(any(own in net for net in networks), (own, networks))
+        self.assertEqual(self.check("8.8.8.8"), [ipaddress.ip_address("8.8.8.8")])
+
+
+# Runs main() as on Windows, with every host pinned to loopback.
+AS_WINDOWS = """
+import importlib.util, ipaddress, sys
+spec = importlib.util.spec_from_file_location("research_fetch", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.public_addresses = lambda *args: [ipaddress.ip_address("127.0.0.1")]
+sys.platform = "win32"
+mod.main(sys.argv[2:])
+"""
+
+
+class WindowsToolTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, base)
+        self.tmp = base / "tmp"
+        self.tmp.mkdir()
+        self.bin = base / "bin"
+        self.bin.mkdir()
+
+    def fetch(self, *args):
+        env = {
+            name: value
+            for name, value in os.environ.items()
+            if name.lower() != "nodefaultcurrentdirectoryinexepath"
+        }
+        env["PATH"] = str(self.bin)
+        env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(self.tmp)))
+        return subprocess.run(
+            [sys.executable, "-B", "-c", AS_WINDOWS, str(FETCH), *args],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=60,
+        )
+
+    def test_says_which_tool_is_missing(self):
+        for command, tool in (("transcript", "uvx"), ("formats", "yt-dlp")):
+            with self.subTest(command):
+                result = self.fetch(command, "dQw4w9WgXcQ")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"{tool} is not installed", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "the fake tool needs sh")
+    def test_tools_start_with_the_temp_folder_off_the_search_path(self):
+        fake = self.bin / "yt-dlp"
+        fake.write_text('#!/bin/sh\necho "$NoDefaultCurrentDirectoryInExePath"\n')
+        fake.chmod(0o755)
+        self.assertEqual(self.fetch("formats", "dQw4w9WgXcQ").stdout, "1\n")
+
+    def plant(self, name):
+        system = Path(os.environ["SystemRoot"], "System32")
+        shutil.copy(system / "hostname.exe", self.tmp / name)
+
+    @unittest.skipUnless(os.name == "nt", "needs Windows")
+    def test_never_runs_a_tool_planted_in_the_temp_folder(self):
+        for command, tool in (("transcript", "uvx"), ("formats", "yt-dlp")):
+            with self.subTest(command):
+                self.plant(f"{tool}.exe")
+                result = self.fetch(command, "dQw4w9WgXcQ")
+                self.assertIn(f"{tool} is not installed", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "needs Windows")
+    def test_get_runs_the_system_curl_not_a_planted_one(self):
+        server = serve(Server, ("127.0.0.1", 0))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.plant("curl.exe")
+        url = f"http://127.0.0.1:{server.server_address[1]}/page"
+        result = self.fetch("get", url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{url} 200", result.stdout)
 
 
 if __name__ == "__main__":

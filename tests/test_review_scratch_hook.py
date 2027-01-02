@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -324,6 +325,38 @@ class WindowsReviewScratchHookTests(unittest.TestCase):
         self.assertBlocked(self.scratch / "\ud800/a.py", "")  # jq versions differ
         self.assertBlocked(self.scratch / "\ufffd/a.py", "unusual Unicode")
 
+    def test_blocks_rare_characters_powershell_calls_normalized(self):
+        # Each character as is and split into its parts, where tidying changes it.
+        spellings = {
+            form
+            for c in map(chr, range(0x10000, 0x110000))
+            for form in (c, unicodedata.normalize("NFD", c))
+            if unicodedata.normalize("NFC", form) != form
+        }
+        missed = subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                "$input | Where-Object { (-join ($_ -split ' ' | ForEach-Object"
+                " { [char]::ConvertFromUtf32([int]$_) })).IsNormalized() }",
+            ],
+            input="\n".join(" ".join(str(ord(c)) for c in s) for s in sorted(spellings)),
+            capture_output=True, check=True, text=True,
+        ).stdout.splitlines()
+        self.assertTrue(missed, "PowerShell now knows every spelling tested")
+        for line in missed:
+            name = "".join(chr(int(c)) for c in line.split())
+            with self.subTest(ascii(name)):
+                self.assertBlocked(self.scratch / name / "a.py", "unusual Unicode")
+
+    def test_overwrites_at_the_longest_path_it_allows(self):
+        room = 255 - len(f"{self.scratch}\\")
+        longest = self.scratch / ("a" * room)
+        self.assertAllowed(longest)
+        longest.write_text("x\n")
+        self.assertAllowed(longest)
+        for extra in range(1, 5):
+            self.assertBlocked(self.scratch / ("a" * (room + extra)), "path over 255")
+
     def test_blocks_device_names(self):
         for name in ("NUL", "con", "COM1.txt", "lpt9", "COM\u00b9", "NUL .txt", "CONOUT$"):
             self.assertBlocked(self.scratch / name, "device name")
@@ -333,7 +366,7 @@ class WindowsReviewScratchHookTests(unittest.TestCase):
     def test_blocks_very_long_and_deep_paths_quickly(self):
         self.assertBlocked(f"{self.repo}\\n" + "\\a" * 600 + "\\f", "path too long")
         self.assertBlocked(f"{self.scratch}\\n" + "\\a" * 33, "more than 32 folders")
-        self.assertBlocked(self.scratch / ("a" * 200) / "b.py", "path over 259")
+        self.assertBlocked(self.scratch / ("a" * 200) / "b.py", "path over 255")
         self.assertAllowed(f"{self.scratch}\\n" + "\\a" * 15)
 
     def test_allows_the_scratch_and_findings_folders(self):

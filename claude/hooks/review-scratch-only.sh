@@ -67,10 +67,11 @@ private_dir() {
       \$folder, \$path = \$stdin.ReadToEnd().Split([char]10)
 
       # Claude Code may tidy a path before writing, and jq replaces broken text,
-      # so refuse a path that either could turn into another name.
-      if (-not \$path.IsNormalized() -or \$path.Contains([string][char]0xFFFD)) { 'path: unusual Unicode'; exit }
-      # fsutil can't count hard links past this length.
-      if (\$path.Length -gt 259) { 'path: path over 259 characters'; exit }
+      # so refuse a path that either could turn into another name. IsNormalized
+      # misses some characters above U+FFFF, so refuse all of those.
+      if (-not \$path.IsNormalized() -or \$path -match '[\uD800-\uDFFF\uFFFD]') { 'path: unusual Unicode'; exit }
+      # fsutil can't count hard links past 259, and the prefix below adds 4.
+      if (\$path.Length -gt 255) { 'path: path over 255 characters'; exit }
       \$drive, \$names = \$path.Split([char[]]'/', [StringSplitOptions]::RemoveEmptyEntries)
       \$at = '\\\\?\\' + \$drive
       \$exists = \$true
