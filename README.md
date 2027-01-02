@@ -360,7 +360,7 @@ These optional files load after the shared configuration; `<profile>` is exactly
 
 | Overlay file | Behavior |
 | --- | --- |
-| `gitconfig.<profile>` | Git include after shared preferences; identity or environment-specific includes |
+| `gitconfig.<profile>` | Git include after shared preferences; identity or environment-specific includes. `diffCoverage.ownedRemote = <host>/<owner>`, repeatable, lists whose repositories the Claude Code coverage hook may run tests in; without it the hook does nothing |
 | `agents/<profile>.md` | Appended to generated agent instructions; shared work rules remain present |
 | `agents/home.codex.override.md` | Replaces the entire managed block in `~/.codex/AGENTS.md` for home only. Missing or blank files keep the usual core and home rules. |
 | `agents/<profile>.claude.md` | Appended to `~/.claude/CLAUDE.md` only, after `agents/<profile>.md`, for Claude Code-only rules |
