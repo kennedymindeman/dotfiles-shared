@@ -326,22 +326,27 @@ class WindowsReviewScratchHookTests(unittest.TestCase):
         self.assertBlocked(self.scratch / "\ufffd/a.py", "unusual Unicode")
 
     def test_blocks_rare_characters_powershell_calls_normalized(self):
-        changing = [
-            c for c in range(0x10000, 0x110000)
-            if unicodedata.normalize("NFC", chr(c)) != chr(c)
-        ]
+        # Each character as is and split into its parts, where tidying changes it.
+        spellings = {
+            form
+            for c in map(chr, range(0x10000, 0x110000))
+            for form in (c, unicodedata.normalize("NFD", c))
+            if unicodedata.normalize("NFC", form) != form
+        }
         missed = subprocess.run(
             [
                 "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                "$input | Where-Object { [char]::ConvertFromUtf32([int]$_).IsNormalized() }",
+                "$input | Where-Object { (-join ($_ -split ' ' | ForEach-Object"
+                " { [char]::ConvertFromUtf32([int]$_) })).IsNormalized() }",
             ],
-            input="\n".join(map(str, changing)),
+            input="\n".join(" ".join(str(ord(c)) for c in s) for s in sorted(spellings)),
             capture_output=True, check=True, text=True,
-        ).stdout.split()
-        self.assertTrue(missed, "PowerShell now knows every character tested")
-        for c in map(int, missed):
-            with self.subTest(f"U+{c:X}"):
-                self.assertBlocked(self.scratch / chr(c) / "a.py", "unusual Unicode")
+        ).stdout.splitlines()
+        self.assertTrue(missed, "PowerShell now knows every spelling tested")
+        for line in missed:
+            name = "".join(chr(int(c)) for c in line.split())
+            with self.subTest(ascii(name)):
+                self.assertBlocked(self.scratch / name / "a.py", "unusual Unicode")
 
     def test_overwrites_at_the_longest_path_it_allows(self):
         room = 255 - len(f"{self.scratch}\\")
