@@ -30,7 +30,20 @@
 # written and with its comments dropped as bash drops them, and passes without
 # checks only when neither reading names a merge or both are inert-only.
 # Parsing arbitrary shell can't be made complete, so everything else that
-# names a merge is refused.
+# names a merge is refused. Also refused, because the merge could be out of
+# sight: a gh api PUT under pulls/ whose last path segment is, or could expand
+# to, merge; gh api graphql --input; and gh alias import followed by another
+# gh command.
+#
+# Known limits: these pass, because the command text doesn't show the merge.
+#   - A script file (sh <file>, source <file>) or eval "$(cat <file>)" that
+#     holds a merge. Running scripts is everyday work, and a file read here
+#     could change before it runs. Refusing only the eval form would leave
+#     sh <file> open.
+#   - A gh alias used in a later command than the one that imported it, or set
+#     up outside this hook. An import on its own merges nothing, so it passes.
+#   - gh api graphql -F query=@<file>: the query is in the file.
+#   - A gh api call whose path holds "pulls/" only inside a variable.
 set -u
 input=$(cat)
 # The form check. The script, a NUL, then the payload, all on stdin: an
@@ -199,22 +212,54 @@ def commands(cmd):
     return parts + ["".join(cur)]
 
 
-def gh_expansion(cmd):
-    """A gh command whose command or subcommand word is entirely an expansion
-    (gh pr $(cat f) 5, gh $a $b 5): it can't be known not to be a merge."""
+def gh_commands(cmd):
+    """The words of each simple command that runs gh, from gh on."""
     for part in commands(cmd):
         words = skeleton(part).split()
         while words and (words[0] in PREFIXES or re.fullmatch(r"\w+=\S*", words[0])):
             words.pop(0)
         if words[:1] and words[0].rsplit("/", 1)[-1] == "gh":
-            if words[1:2] == [WILD] or (words[1:2] != ["api"] and words[2:3] == [WILD]):
-                return True
-    return False
+            yield words
+
+
+def gh_expansion(cmd):
+    """A gh command whose command or subcommand word is entirely an expansion
+    (gh pr $(cat f) 5, gh $a $b 5): it can't be known not to be a merge."""
+    return any(words[1:2] == [WILD] or (words[1:2] != ["api"] and words[2:3] == [WILD])
+               for words in gh_commands(cmd))
+
+
+def put_could_merge(words):
+    """A gh api call that can be a PUT under pulls/ whose last path segment
+    holds an expansion or glob that could spell merge."""
+    methods = re.findall(r"(?:^| )(?:-i?x[ =]?|--method[ =])(\S+)", " ".join(words))
+    if not any(could_be(m, "put") or not m.strip(WILD) for m in methods):
+        return False
+    lasts = [w.rsplit("/", 1)[-1] for w in words if "pulls/" in w]
+    return any(WILD in last and (could_be(last, "merge") or not last.strip(WILD))
+               for last in lasts)
+
+
+def hidden_merge(cmd):
+    """Why cmd could run a merge its text doesn't show, or None."""
+    for m in re.finditer(r"\bgh\s+api\b", cmd):  # also inside $(...)
+        words = skeleton(commands(cmd[m.end():])[0]).split()
+        if put_could_merge(words):
+            return "the last part of a PUT path under pulls/ could expand to merge"
+        if (any(re.fullmatch(r"(https?://\S+/)?/?graphql/?", w) for w in words)
+                and any(w.split("=")[0] == "--input" for w in words)):
+            return ("gh api graphql --input hides its query from the gate; "
+                    "pass it as -f query='<text>'")
+    runs = [words[1:3] for words in gh_commands(cmd)]
+    if ["alias", "import"] in runs[:-1]:
+        return "a gh command after gh alias import could be an alias for a merge"
+    return None
 
 
 def names_merge(cmd):
     bare = re.sub(r"\$\{[^}]*\}|\$\w+|[\"'\\`]", "", cmd)
-    if possible_merge(cmd) or possible_merge(bare) or gh_expansion(cmd):
+    if (possible_merge(cmd) or possible_merge(bare) or gh_expansion(cmd)
+            or hidden_merge(cmd)):
         return True
     words = [w for w in re.split(r"[\s;&|()<>{}]+", skeleton(cmd)) if w]
     gh = any(could_be(w.rsplit("/", 1)[-1], "gh") for w in words)
@@ -228,7 +273,9 @@ def names_merge(cmd):
 
 def api_without_merge(words):
     """A gh api call whose endpoint can't be a merge: outside flag values, no
-    word is quoted, names graphql, or contains merge."""
+    word is quoted, names graphql, contains merge, or could expand to it."""
+    if put_could_merge(skeleton(" ".join(words).replace(QUOTED, WILD)).split()):
+        return False
     words = iter(words)
     for word in words:
         if word in API_VALUE_FLAGS:
@@ -308,6 +355,9 @@ text = strip_comments(cmd)
 if ((not names_merge(cmd) and not names_merge(text))
         or (only_quoted_text(cmd) and only_quoted_text(text))):
     sys.exit(0)
+hidden = hidden_merge(cmd) or hidden_merge(text)
+if hidden:
+    noncanonical(hidden)
 if re.search(r"[\n\r\\`$;|<>(){}*?\[\]~!]", cmd):
     noncanonical("it has a newline, backslash, backtick, or one of $ ; | < > ( ) { } * ? [ ] ~ !")
 quote = ""
